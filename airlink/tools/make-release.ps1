@@ -52,6 +52,16 @@ if (Test-Path $lua) {
     New-Item -ItemType Directory -Force -Path $dst | Out-Null
     Copy-Item -Recurse (Join-Path $lua '*') $dst
 }
+# Licences: AirLink's own and every library compiled into the binaries, next to the mod's files and in
+# the full package's root.
+$tpl = Join-Path $stage 'THIRD-PARTY-LICENSES.txt'
+python (Join-Path $PSScriptRoot 'third-party-licenses.py') $tpl
+if ($LASTEXITCODE -ne 0) { throw 'writing THIRD-PARTY-LICENSES.txt failed' }
+Copy-Item (Join-Path $repo 'LICENSE') (Join-Path $stage 'LICENSE.txt')
+$modDir = Join-Path $plug 'cyber_engine_tweaks\mods\AirLink'
+New-Item -ItemType Directory -Force -Path $modDir | Out-Null
+Copy-Item $tpl $modDir
+Copy-Item (Join-Path $stage 'LICENSE.txt') $modDir
 # Radio-station icon (built by tools\build-icon-archive.ps1, committed): the game loads it from archive\pc\mod.
 $icon = Join-Path $ws 'cet\archive\AirLink.archive'
 if (Test-Path $icon) {

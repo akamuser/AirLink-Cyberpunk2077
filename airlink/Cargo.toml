@@ -1,0 +1,18 @@
+[workspace]
+resolver = "3"
+members = ["crates/airlink-raop", "crates/airlink-stream", "crates/airlink-media", "crates/airlink-lyrics", "crates/airlink-align", "crates/airlink-app", "crates/airlink-proto", "crates/airlink-asi"]
+
+[workspace.package]
+edition = "2024"
+version = "0.2.0"
+license = "MIT"
+
+[profile.release]
+debug = 1
+
+# Release zip: no debug info, symbols stripped (the daily `release` build keeps
+# line-level debug info for readable crash backtraces).
+[profile.dist]
+inherits = "release"
+debug = 0
+strip = true

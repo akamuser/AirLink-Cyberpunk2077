@@ -1,0 +1,33 @@
+[package]
+name = "airlink-asi"
+description = "AirLink.asi: loaded by CET's ASI loader, runs AirLink inside the game process. No game hooks."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lib]
+name = "airlink_asi"
+crate-type = ["cdylib"]
+
+[dependencies]
+airlink-proto = { path = "../airlink-proto" }
+# The companion itself, headless (no egui window): runs inside the game process.
+airlink-app = { path = "../airlink-app", default-features = false }
+airlink-raop = { path = "../airlink-raop" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101", features = [
+  "Win32_Foundation",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Pipes",
+  "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+windows = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+# Test helper (see tests/load.rs): a process that loads the DLL like the ASI loader.
+[[bin]]
+name = "asi-host"
+path = "src/bin/asi-host.rs"
+test = false

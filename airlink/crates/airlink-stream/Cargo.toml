@@ -1,0 +1,14 @@
+[package]
+name = "airlink-stream"
+description = "Local HTTP PCM stream (endless WAV and MP3) for the RadioExt station"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+# Pure-Rust MP3 (MPEG-1 Layer III, CBR) encoder, MIT OR Apache-2.0, no dependencies.
+audio2mp3-core = "0.2"
+
+[dev-dependencies]
+# Pure-Rust decoder (MIT OR Apache-2.0; its encoder feature is GPL and stays off).
+sori-mp3 = "0.1"

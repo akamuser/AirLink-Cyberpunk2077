@@ -1,0 +1,24 @@
+[package]
+name = "airlink-raop"
+description = "AirPlay 1 (RAOP) audio receiver for Night City AirLink"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+rsa = { version = "0.10", features = ["pkcs1v15"] }
+getrandom = { version = "0.4", features = ["sys_rng"] }
+sha1 = "0.11"
+aes = "0.9"
+base64 = "0.23"
+mdns-sd = "0.22"
+symphonia-core = "0.6"
+symphonia-codec-alac = "0.6"
+ctrlc = "3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+md-5 = "0.11"
+airlink-stream = { path = "../airlink-stream" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.101", features = ["Win32_Foundation", "Win32_NetworkManagement_Dns", "Win32_System_SystemInformation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }

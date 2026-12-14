@@ -1,0 +1,16 @@
+[package]
+name = "airlink-align"
+description = "Lyrics aligner: timing lyrics against the real audio"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[[bin]]
+name = "align-test"
+path = "src/bin/align-test.rs"
+
+[[bin]]
+name = "align-gen"
+path = "src/bin/align-gen.rs"

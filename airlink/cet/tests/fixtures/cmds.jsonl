@@ -1,0 +1,16 @@
+{"t":"answer","id":3,"answer":"once"}
+{"t":"answer","id":4,"answer":"always"}
+{"t":"answer","id":5,"answer":"deny"}
+{"t":"answer","id":6,"answer":"block"}
+{"t":"resync"}
+{"t":"wrong_lyrics"}
+{"t":"set_mode","mode":"allowlist"}
+{"t":"set_password","password":"p\"w\\x"}
+{"t":"set_password","password":null}
+{"t":"set_name","name":"Night \"City\""}
+{"t":"tuned","on":true}
+{"t":"tuned","on":false}
+{"t":"pause"}
+{"t":"play"}
+{"t":"next"}
+{"t":"prev"}

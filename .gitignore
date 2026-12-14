@@ -1,0 +1,22 @@
+# Project-local Rust toolchain (recreate with rustup-init, see airlink/README.md)
+/.toolchain/
+
+# Build output
+/airlink/target*/
+
+# Receiver output: recordings, header dumps, logs (personal data)
+airlink-out/
+*.wav
+
+# Access config: may contain the speaker password and device MACs
+airlink-config.json
+airlink-config.json.*
+*.json.bad
+*.json.tmp
+
+# Aligner test songs (copyrighted audio, never committed or shipped)
+/airlink/tests/aligner/
+
+# Launcher copy of the release exe (AirLink.exe)
+/airlink/dist/
+/airlink/release/

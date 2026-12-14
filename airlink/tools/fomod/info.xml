@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<fomod>
+  <Name>AirLink</Name>
+  <Version>@VERSION@</Version>
+  <Description>Your own music on the Night City radio. Requires Cyber Engine Tweaks.</Description>
+</fomod>

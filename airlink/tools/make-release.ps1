@@ -73,26 +73,38 @@ Copy-Item (Join-Path $bin 'airlink-latency.exe') $stage
 Copy-Item (Join-Path $bin 'airlink-debug.exe') $stage
 Copy-Item (Join-Path $ws 'tools\RELEASE-README.txt') (Join-Path $stage 'README.txt')
 
-# The mod download (Nexus style): unzip into the game folder, nothing else to do. Only bin\ and archive\.
+# The mod download (Nexus style): unzip into the game folder, nothing else to do. bin\, archive\ and fomod\.
+# fomod\ is for Vortex: its FOMOD installer runs before the Cyberpunk extension, whose ASI installer
+# refuses a zip with bin\x64\plugins\*.asi and anything outside bin\x64\plugins ("Too many files in ASI
+# Mod!"). ModuleConfig.xml just copies bin\ and archive\, with no questions.
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+function Write-GameZip([string]$From, [string]$ZipPath) {
+    # Forward slashes in the entry names, files only (Compress-Archive on Windows PowerShell writes
+    # backslashes and folder entries, which some extractors and mod managers mishandle).
+    if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
+    $zf = [System.IO.Compression.ZipFile]::Open($ZipPath, 'Create')
+    try {
+        $root = (Resolve-Path $From).Path.TrimEnd('\') + '\'
+        foreach ($f in Get-ChildItem -Recurse -File $From) {
+            $entry = $f.FullName.Substring($root.Length).Replace('\', '/')
+            [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zf, $f.FullName, $entry, 'Optimal')
+        }
+    } finally { $zf.Dispose() }
+}
 $drop = Join-Path $out "$name-mod"
 if (Test-Path $drop) { Remove-Item -Recurse -Force $drop }
 New-Item -ItemType Directory -Force -Path $drop | Out-Null
 Copy-Item -Recurse (Join-Path $stage 'cet\*') $drop
 Get-ChildItem -Recurse -File $drop -Include 'state.json', 'cmd.jsonl', 'game.json', 'prefs.json', '*.tmp' | Remove-Item -Force
+$fomod = Join-Path $drop 'fomod'
+New-Item -ItemType Directory -Force -Path $fomod | Out-Null
+Copy-Item (Join-Path $PSScriptRoot 'fomod\ModuleConfig.xml') $fomod
+$info = (Get-Content -Raw -Encoding UTF8 (Join-Path $PSScriptRoot 'fomod\info.xml')).Replace('@VERSION@', $Version)
+[System.IO.File]::WriteAllText((Join-Path $fomod 'info.xml'), $info, (New-Object System.Text.UTF8Encoding $false))
 $dropZip = Join-Path $out "$name-mod.zip"
-if (Test-Path $dropZip) { Remove-Item -Force $dropZip }
-# Forward slashes in the entry names (Compress-Archive on Windows PowerShell writes backslashes, which
-# some extractors and mod managers mishandle).
-Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
-$zf = [System.IO.Compression.ZipFile]::Open($dropZip, 'Create')
-try {
-    $root = (Resolve-Path $drop).Path.TrimEnd('\') + '\'
-    foreach ($f in Get-ChildItem -Recurse -File $drop) {
-        $entry = $f.FullName.Substring($root.Length).Replace('\', '/')
-        [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zf, $f.FullName, $entry, 'Optimal')
-    }
-} finally { $zf.Dispose() }
-Write-Host "Mod zip (unzip into the game folder): $dropZip"
+Write-GameZip $drop $dropZip
+Write-Host "Mod zip (unzip into the game folder; Vortex installs it through fomod\): $dropZip"
+foreach ($old in @("$name-icon", "$name-icon.zip")) { $p = Join-Path $out $old; if (Test-Path $p) { Remove-Item -Recurse -Force $p } }
 
 $zip = Join-Path $out "$name.zip"
 if (Test-Path $zip) { Remove-Item -Force $zip }

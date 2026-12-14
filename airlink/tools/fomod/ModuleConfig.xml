@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Vortex runs its FOMOD installer before the Cyberpunk 2077 extension's own installers. That extension
+     sends any zip with bin\x64\plugins\*.asi to its ASI installer, which refuses the archive\ folder
+     ("Too many files in ASI Mod!"). With this file, Vortex copies both folders as they are, with no
+     questions. Manual install is unchanged: unzip into the game folder. -->
+<config xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://qconsulting.ca/fo3/ModConfig5.0.xsd">
+  <moduleName>AirLink</moduleName>
+  <requiredInstallFiles>
+    <folder source="bin" destination="bin" />
+    <folder source="archive" destination="archive" />
+  </requiredInstallFiles>
+</config>

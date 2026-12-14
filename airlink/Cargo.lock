@@ -44,11 +44,11 @@ dependencies = [
 
 [[package]]
 name = "airlink-align"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "airlink-app"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "airlink-align",
  "airlink-lyrics",
@@ -68,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "airlink-asi"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "airlink-app",
  "airlink-proto",
@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "airlink-lyrics"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -89,7 +89,7 @@ dependencies = [
 
 [[package]]
 name = "airlink-media"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "windows",
  "windows-core",
@@ -97,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "airlink-proto"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -105,7 +105,7 @@ dependencies = [
 
 [[package]]
 name = "airlink-raop"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aes",
  "airlink-stream",
@@ -125,7 +125,7 @@ dependencies = [
 
 [[package]]
 name = "airlink-stream"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "audio2mp3-core",
  "sori-mp3",

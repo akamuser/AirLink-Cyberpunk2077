@@ -16,8 +16,8 @@ lyrics shown as in-game subtitles.
 
 ## Requirements
 
-- Cyberpunk 2077 on PC, patch **2.51** (the version it is tested on).
-- [Cyber Engine Tweaks](https://www.nexusmods.com/cyberpunk2077/mods/107) (CET) **1.39** or newer.
+- Cyberpunk 2077 on PC, patch **2.51** or **2.5** (tested on both).
+- [Cyber Engine Tweaks](https://www.nexusmods.com/cyberpunk2077/mods/107) (CET) for your game version: **1.39** or newer on 2.51, **1.38** on 2.5.
 - Windows 10 or 11.
 - An internet connection for the lyrics (song lookups only; the music never leaves your PC).
 

@@ -1,7 +1,7 @@
 # AirLink (CET part)
 
 The in-game side of AirLink: lyrics on screen, a menu, the "allow this phone?" pop-up, and the glue
-that tells AirLink when you are in a car. It needs only **Cyber Engine Tweaks** (CET) 1.39 or newer.
+that tells AirLink when you are in a car. It needs only **Cyber Engine Tweaks** (CET): 1.39 or newer on game 2.51, 1.38 on 2.5.
 No RED4ext, redscript, RadioExt or Codeware.
 
 ## Install

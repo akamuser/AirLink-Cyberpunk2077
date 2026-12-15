@@ -16,7 +16,7 @@ What's in here
 - airlink-latency.exe  Measures the audio delay of the AirLink output.
 - airlink-debug.exe    Developer window with every detail.
 
-Requirements: Cyberpunk 2077 patch 2.51, Cyber Engine Tweaks 1.39+, Windows 10/11.
+Requirements: Cyberpunk 2077 patch 2.51 or 2.5, Cyber Engine Tweaks 1.39+ (2.51) or 1.38 (2.5), Windows 10/11.
 
 In the game: CET overlay -> Bindings -> AirLink -> bind "AirLink menu". In the menu pick
 where the music comes from: PC apps, a Music folder, or your iPhone (AirPlay). Then pick

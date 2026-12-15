@@ -107,12 +107,38 @@ Settings > Accessibility > Subtitles, and the menu tells you if that setting is 
   works. Look in `AirLink-asi.log` next to it.
 - **No subtitles:** switch on dialogue subtitles in the game settings, or pick **Overlay** in the menu.
 - **Lyrics early or late:** use **Timing** in the menu.
-- **iPhone doesn't see "Night City Radio":** the PC and the phone must be on the same network. If you
-  pressed Cancel on the Windows Firewall prompt, open Windows Security > Firewall & network protection >
-  Allow an app through firewall, and allow **Cyberpunk 2077**.
+- **iPhone doesn't see "Night City Radio":** see [the iPhone can't find AirLink](#the-iphone-cant-find-airlink-windows-firewall) below.
 - **A song has no lyrics:** LRCLIB may not have it. Synced lyrics only show when a trusted match is found.
 - **Bug reports:** include the AirLink log from `%APPDATA%\AirLink\logs` and any `[AirLink]` lines from the
   CET console.
+
+### The iPhone can't find AirLink (Windows Firewall)
+
+AirLink runs **inside the game**, so Windows Firewall sees it as **Cyberpunk 2077**, not as "AirLink". If
+"Night City Radio" does not show up in the iPhone's AirPlay list, the firewall is usually blocking the game.
+
+1. Open **Windows Security > Firewall & network protection > Allow an app through firewall**.
+2. Click **Change settings** (needs admin).
+3. Find **Cyberpunk 2077** (or `Cyberpunk2077.exe`) in the list. Not there? **Allow another app... > Browse**
+   and pick `Cyberpunk 2077\bin\x64\Cyberpunk2077.exe` in your game folder.
+4. Tick **Private**. Tick **Public** too if Windows has your home network set to Public.
+5. Click **OK** and restart the game.
+
+Or in an **administrator** PowerShell (change the path to your game folder):
+
+```powershell
+New-NetFirewallRule -DisplayName 'AirLink (Cyberpunk 2077)' -Direction Inbound -Action Allow -Profile Private -Program 'C:\Program Files (x86)\Steam\steamapps\common\Cyberpunk 2077\bin\x64\Cyberpunk2077.exe'
+```
+
+Better than allowing Public: set your home network to **Private** (Settings > Network & internet > Wi-Fi or
+Ethernet > your network > Private network).
+
+Still not showing up:
+
+- The PC and the iPhone must be on the **same network** (same router, not the guest Wi-Fi). A PC on Ethernet
+  is fine.
+- Routers with **AP / client isolation** switched on, or a separate VLAN, block AirPlay discovery.
+- A third-party antivirus firewall needs the same exception for `Cyberpunk2077.exe`.
 
 ## Building from source
 

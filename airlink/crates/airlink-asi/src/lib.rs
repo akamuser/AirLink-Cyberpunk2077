@@ -11,13 +11,19 @@
 //! ([`bridge`]), so the bridge status stays "connected". Logs go to
 //! `AirLink-asi.log` next to the DLL and to AirLink's daily log.
 //!
-//! `DllMain` only spawns the thread; everything is wrapped in `catch_unwind`.
+//! When the game's window is gone ([`window`]) the phone's session ends and the receiver leaves
+//! the phone's list, before the game process itself has ended.
+//!
+//! `DllMain` only spawns the thread; everything is wrapped in `catch_unwind`. It does nothing when
+//! the process ends: our threads are gone by then and the loader lock is held, so no network call is
+//! safe.
 
 #![cfg(windows)]
 
 mod bridge;
 mod inproc;
 mod log;
+mod window;
 
 use std::ffi::c_void;
 use std::panic::catch_unwind;

@@ -46,6 +46,8 @@ impl Dump {
     pub fn request(&self, conn: u64, r: &Request) {
         let mut s = format!(">> {} conn#{conn}\n{} {} {}\n", logx::timestamp(), r.method, r.uri, r.version);
         for (k, v) in &r.headers {
+            // The answer to the speaker password could be used to guess it.
+            let v = if k.eq_ignore_ascii_case("Authorization") { "(left out)" } else { v.as_str() };
             s.push_str(&format!("{k}: {v}\n"));
         }
         if !r.body.is_empty() {
@@ -104,8 +106,8 @@ pub struct Identity {
     pub headers: BTreeMap<String, BTreeSet<String>>,
 }
 
-/// Headers that are the same on every request and carry no identity.
-const BORING: &[&str] = &["cseq", "content-length", "content-type", "rtp-info", "range", "transport", "session"];
+/// Headers that are the same on every request and carry no identity, and login data.
+const BORING: &[&str] = &["authorization", "cseq", "content-length", "content-type", "rtp-info", "range", "transport", "session"];
 
 impl Identity {
     pub fn observe(&mut self, r: &Request) {
@@ -155,7 +157,7 @@ impl Identity {
         s += &row("User-Agent", self.first("User-Agent"));
         s += &row("Client-Instance", self.first("Client-Instance"));
         s += &row("reverse mDNS host", self.host_name.as_deref());
-        s += &row("peer MAC (ARP)", self.peer_mac.as_deref());
+        s += &row("peer MAC", self.peer_mac.as_deref());
         s += &row("SDP o=", self.sdp_origin.as_deref());
         s += &row("SDP s=", self.sdp_session.as_deref());
         s += &row("SDP i=", self.sdp_info.as_deref());

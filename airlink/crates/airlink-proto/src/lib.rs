@@ -12,6 +12,7 @@
 //! companion treats a client that pings as the game bridge.
 
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// Protocol version carried by `hello`.
 pub const VERSION: u32 = 1;
@@ -228,6 +229,8 @@ pub fn parse_server(line: &str) -> Result<ServerMsg, String> {
 pub const FILE_STATE: &str = "state.json";
 pub const FILE_CMD: &str = "cmd.jsonl";
 pub const FILE_GAME: &str = "game.json";
+/// AirLink -> Lua: the text of lyrics without times ([`FileLines`]), rewritten only when a line moves.
+pub const FILE_LINES: &str = "lines.json";
 /// Version carried by `state.json` (`v`).
 pub const FILE_VERSION: u32 = 1;
 
@@ -266,6 +269,77 @@ pub struct FileLyrics {
     pub status: String,
     /// A re-sync / wrong-lyrics request makes sense.
     pub can_resync: bool,
+    /// The player picked the lyrics of this song by hand.
+    #[serde(default)]
+    pub picked: bool,
+    /// Shown with estimated times (`status` says so): these lyrics have none of their own.
+    #[serde(default)]
+    pub estimated: bool,
+    /// Only for `estimated` lyrics: what the player needs to place their lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<FilePlace>,
+}
+
+/// The sound map of the playing song, for lyrics without times.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct FilePlace {
+    /// Number of these lyrics in this song; `place_line` and `place_clear` name it.
+    pub id: u64,
+    /// The `rev` of `lines.json` that belongs to this.
+    pub rev: u64,
+    /// Voice range loudness, one hex digit per bar; '-' = not heard yet.
+    pub bars: String,
+    pub bar_ms: i64,
+    pub song_ms: u64,
+    /// The place in the song (on the scale of the line starts) when `state.t_ms` was written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_ms: Option<i64>,
+}
+
+/// `lines.json`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct FileLines {
+    pub rev: u64,
+    pub lines: Vec<FileLine>,
+    /// The same as `rev`, and last (see [`FileState::end`]).
+    pub end: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct FileLine {
+    pub ms: i64,
+    pub text: String,
+    /// A good one to place: the start of a verse or of a part of a long one.
+    pub mark: bool,
+    /// The player placed it.
+    pub placed: bool,
+}
+
+/// The lyrics search by hand for the playing song.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct FileSearch {
+    /// Number of this search; `pick_lyrics` names it.
+    pub id: u64,
+    /// busy | done | failed (no answer from the lyrics service)
+    pub state: String,
+    pub hits: Vec<FileHit>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct FileHit {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// Has line times.
+    pub timed: bool,
+    /// Has no line times, but its length fits the playing song: it can be picked and runs with estimated times.
+    #[serde(default)]
+    pub estimated: bool,
+    /// These are the lyrics in use.
+    pub in_use: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -304,6 +378,12 @@ pub struct FileSettings {
     pub boost_db: f32,
     #[serde(default)]
     pub auto_level: bool,
+    /// The phone is connected and playing, but none of its audio arrives.
+    #[serde(default)]
+    pub phone_no_audio: bool,
+    /// Phones are asked to send audio and sync to one port (a workaround, off by default).
+    #[serde(default)]
+    pub shared_port: bool,
 }
 
 /// `state.json`: everything the Lua mod shows.
@@ -316,12 +396,22 @@ pub struct FileState {
     pub seq: u64,
     pub track: Option<FileTrack>,
     pub lyrics: FileLyrics,
+    /// Only after a search, until the song changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<FileSearch>,
     pub approvals: Vec<FileApproval>,
     pub settings: FileSettings,
     /// Text such as "Game bridge: connected (game pid 123)".
     pub bridge: String,
     /// connected | not_yet | lost
     pub bridge_status: String,
+    /// The same number as `seq`, and the last field: the file is rewritten in place, so a reader that
+    /// finds two different numbers caught it half-written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<u64>,
+    /// Goes to [`FILE_LINES`], not into this file.
+    #[serde(skip)]
+    pub lines: Option<Arc<FileLines>>,
 }
 
 /// One line of `cmd.jsonl` (Lua -> AirLink), e.g. `{"t":"answer","id":3,"answer":"once"}`.
@@ -331,6 +421,21 @@ pub enum FileCmd {
     Answer { id: u64, answer: Answer },
     Resync,
     WrongLyrics,
+    /// Search lyrics by hand: artist, title or both.
+    SearchLyrics { text: String },
+    /// Use hit `id` of search `search` for the playing song, now and next time.
+    PickLyrics { search: u64, id: String },
+    /// Drop the pick for the playing song: back to automatic lyrics.
+    AutoLyrics,
+    /// Lyrics without times: line `line` (from 0) starts at `ms`; without `ms` it is not placed any more.
+    PlaceLine {
+        place: u64,
+        line: usize,
+        #[serde(default)]
+        ms: Option<i64>,
+    },
+    /// Forget all placed lines of the playing song.
+    PlaceClear { place: u64 },
     SetMode { mode: String },
     /// `null` clears the password.
     SetPassword {
@@ -350,6 +455,8 @@ pub enum FileCmd {
     SetBoost { db: f32 },
     /// Auto level: even out quiet and loud songs.
     SetAutoLevel { on: bool },
+    /// Audio and sync on one port; takes effect when the phone connects again.
+    SetSharedPort { on: bool },
     Pause,
     Play,
     Next,
@@ -460,6 +567,13 @@ mod tests {
     fn file_cmds_parse() {
         assert_eq!(parse_file_cmd(r#"{"t":"answer","id":3,"answer":"once"}"#).unwrap(), FileCmd::Answer { id: 3, answer: Answer::Once });
         assert_eq!(parse_file_cmd(r#"{"t":"wrong_lyrics"}"#).unwrap(), FileCmd::WrongLyrics);
+        // The same lines as in cet/tests/run.lua ("search: ... line").
+        assert_eq!(parse_file_cmd(r#"{"t":"search_lyrics","text":"The \"Artist\" 米"}"#).unwrap(), FileCmd::SearchLyrics { text: "The \"Artist\" \u{7c73}".into() });
+        assert_eq!(parse_file_cmd(r#"{"t":"place_line","place":9,"line":2,"ms":61500}"#).unwrap(), FileCmd::PlaceLine { place: 9, line: 2, ms: Some(61_500) });
+        assert_eq!(parse_file_cmd(r#"{"t":"place_line","place":9,"line":2}"#).unwrap(), FileCmd::PlaceLine { place: 9, line: 2, ms: None });
+        assert_eq!(parse_file_cmd(r#"{"t":"place_clear","place":9}"#).unwrap(), FileCmd::PlaceClear { place: 9 });
+        assert_eq!(parse_file_cmd(r#"{"t":"pick_lyrics","search":3,"id":"lrclib:42"}"#).unwrap(), FileCmd::PickLyrics { search: 3, id: "lrclib:42".into() });
+        assert_eq!(parse_file_cmd(r#"{"t":"auto_lyrics"}"#).unwrap(), FileCmd::AutoLyrics);
         assert_eq!(parse_file_cmd(r#"{"t":"set_password","password":null}"#).unwrap(), FileCmd::SetPassword { password: None });
         assert_eq!(parse_file_cmd(r#"{"t":"tuned","on":true}"#).unwrap(), FileCmd::Tuned { on: true });
         assert!(parse_file_cmd(r#"{"t":"nope"}"#).is_err());
@@ -475,6 +589,7 @@ mod tests {
         assert_eq!(parse_file_cmd(r#"{"t":"set_shuffle","on":true}"#).unwrap(), FileCmd::SetShuffle { on: true });
         assert_eq!(parse_file_cmd(r#"{"t":"set_boost","db":4}"#).unwrap(), FileCmd::SetBoost { db: 4.0 });
         assert_eq!(parse_file_cmd(r#"{"t":"set_auto_level","on":true}"#).unwrap(), FileCmd::SetAutoLevel { on: true });
+        assert_eq!(parse_file_cmd(r#"{"t":"set_shared_port","on":true}"#).unwrap(), FileCmd::SetSharedPort { on: true });
         assert_eq!("Always".parse::<LocalAudio>().unwrap(), LocalAudio::Always);
         assert!("loud".parse::<LocalAudio>().is_err());
         assert_eq!(serde_json::to_string(&LocalAudio::Auto).unwrap(), "\"auto\"");

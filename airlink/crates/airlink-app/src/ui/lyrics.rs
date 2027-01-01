@@ -8,7 +8,7 @@ use eframe::egui::{self, Color32, RichText};
 pub fn status_color(k: StatusKind) -> Color32 {
     match k {
         StatusKind::Synced => Color32::from_rgb(110, 210, 130),
-        StatusKind::SongPosition => Color32::from_rgb(130, 190, 240),
+        StatusKind::SongPosition | StatusKind::Estimated => Color32::from_rgb(130, 190, 240),
         StatusKind::Searching | StatusKind::Checking | StatusKind::Waiting => Color32::from_rgb(240, 200, 90),
         StatusKind::NotFound | StatusKind::Error => Color32::from_rgb(240, 100, 100),
         StatusKind::Instrumental | StatusKind::TextOnly | StatusKind::Hidden => Color32::from_rgb(190, 150, 230),
@@ -35,6 +35,7 @@ pub fn lyrics_panel(ui: &mut egui::Ui, s: &Snapshot, app: &mut App) {
             ui.weak(match t {
                 Timing::Aligned => "(aligned to audio)",
                 Timing::SongPosition => "(song position)",
+                Timing::Estimated => "(estimated)",
             });
         }
     });
@@ -140,27 +141,30 @@ pub fn search_panel(ui: &mut egui::Ui, s: &Snapshot, app: &mut App) {
     ui.horizontal(|ui| {
         ui.add(egui::TextEdit::singleline(&mut app.search_artist).hint_text("Artist").desired_width(150.0));
         ui.add(egui::TextEdit::singleline(&mut app.search_title).hint_text("Title").desired_width(190.0));
-        if ui.add_enabled(!s.search_busy, egui::Button::new("Search")).clicked() {
-            app.src.cmd(Cmd::Search { artist: app.search_artist.clone(), title: app.search_title.clone() });
+        if ui.add_enabled(!s.search_busy(), egui::Button::new("Search")).clicked() {
+            app.src.cmd(Cmd::Search(format!("{} {}", app.search_artist, app.search_title)));
         }
-        if s.search_busy {
+        if s.search_busy() {
             ui.spinner();
         }
+        if s.lyric.picked && ui.button("Back to automatic lyrics").clicked() {
+            app.src.cmd(Cmd::AutoLyrics);
+        }
     });
-    if s.search_hits.is_empty() {
-        if !s.search_busy {
+    let Some(search) = s.search.as_ref().filter(|x| !x.hits.is_empty()) else {
+        if !s.search_busy() {
             ui.weak("No results listed");
         }
         return;
-    }
+    };
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        for (i, h) in s.search_hits.iter().enumerate() {
+        for h in &search.hits {
             ui.horizontal(|ui| {
                 if ui.small_button("Use").clicked() {
-                    app.src.cmd(Cmd::PickResult(i));
+                    app.src.cmd(Cmd::PickResult { search: search.id, id: h.id.clone() });
                 }
-                ui.label(&h.label);
+                ui.label(format!("{} - {}", h.artist, h.title));
                 if let Some(d) = h.duration_ms {
                     ui.weak(fmt_ms(d as i64));
                 }

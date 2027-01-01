@@ -13,6 +13,7 @@ pub mod dsp;
 pub mod expected;
 pub mod glide;
 pub mod lrc;
+pub mod soundmap;
 pub mod synth;
 pub mod wavio;
 

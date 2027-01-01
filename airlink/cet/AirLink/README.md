@@ -52,21 +52,29 @@ ignored while you hold W).
 
 ## What you see
 - **Lyrics line:** by default shown as the game's own subtitles (game font, position and subtitle
-  settings, speaker name = the artist), one line when it starts, hidden when it ends. In the menu,
-  **Subtitles** can be **Game / Overlay / Off**. "Overlay" is AirLink's own line (bottom centre, current
-  line large, next line dim, no CET overlay needed). If the game subtitles ever error, AirLink switches to
-  the overlay by itself. It shows only when AirLink has lyrics it trusts for the current song.
+  settings, speaker name = the artist). Each line goes after 3 seconds (**Hide each line after** in the
+  menu: 1 to 30 seconds, or off). In the menu, **Lyrics** can be **Subtitles / Off**.
+  Lyrics show only when AirLink has some it trusts for the current song.
 - **Approval pop-up:** when an unknown phone wants to stream, "<name> wants to stream" appears at the
   top with a countdown. Press your Allow or Deny key. If the CET overlay is open you can click
   **Allow once / Always / Deny / Block** instead.
 - **Menu window ("AirLink"):** needs the mouse, and CET only gives the mouse to windows while its
   overlay is open. So:
   - With the **overlay open**, the window is there and fully clickable: music source (and the iPhone
-    settings), now playing with Prev / Play-Pause / Next, lyrics (Subtitles / Overlay / Off, timing,
-    overlay height and size, **Wrong lyrics**), and **Start on AirLink in vehicles**.
+    settings), now playing with Prev / Play-Pause / Next, lyrics (Subtitles / Off, timing,
+    how long a line stays, **Wrong lyrics**, **Search lyrics**), and **Start on AirLink in vehicles**.
   - With the overlay closed, the "AirLink menu" key pins a read-only status window in the top right
     (no clicking; use the bindings above for actions).
 - If AirLink is not running, the menu says so and nothing is sent.
+- **Search lyrics** (in the menu): type artist, title or both, press **Search** (or Enter) and click a result.
+  AirLink uses it for the playing song now and every next time, whichever music source plays it (same title,
+  artist and length). Only the typed text is sent to LRCLIB. **Back to automatic lyrics** drops your pick.
+
+- **Place the lyrics** (in the menu, only for lyrics that have no times): the picture shows how loud the voice
+  range of the song is, with a mark for every line. It fills while the song plays. Drag a mark to where that line
+  is sung, or pick a line with **<** and **>** and press **Starts now** when you hear it. AirLink spreads the other
+  lines between the ones you placed. Three or more over the whole song work best (each verse start is ideal).
+  AirLink remembers them for this song.
 
 ## The AirLink radio
 AirLink is a station in the game's own car-radio list, named **404.0 AirLink**, at the end of the list
@@ -98,7 +106,15 @@ respected until you get in or out of a vehicle.
 radio: the artist's name in red, the lyrics in blue, like a character talking. They follow
 the dialogue subtitles switch in Settings > Accessibility > Subtitles (the menu tells you when it is off). At most two lines
 are on screen; a new line pushes the oldest out. Lyrics show only while AirLink is the station playing:
-radio off, another station or a paused song clears them. "Overlay" in the menu always works.
+radio off, another station or a paused song clears them.
+**Other scripts:** Japanese, Korean, Chinese, Cyrillic, Greek, Arabic, Hebrew, Thai and Vietnamese lyrics use the
+game's own fonts for them, whatever language the game is in. Arabic, Persian and Urdu letters are joined; vowel marks
+are left out, and so is the small v of some Kurdish letters. A few rare characters are not in those fonts, and
+there is none for Hindi and other Indian scripts. The menu itself uses CET's font: when it shows "?" for letters,
+it tells you what to set in CET's `config.json`.
+**Singer** in the menu changes the name shown (empty = the artist) and the colours of the name and the lyrics,
+for all singers or only the artist that is playing (an artist's own settings win). **Reset** goes back to the
+game's look. Only AirLink's lines change, never the game's dialogue.
 **Lyrics timing** in the menu moves the game lyrics earlier (default -1000 ms, range -3000..0) if they
 come in late.
 
@@ -108,9 +124,9 @@ The station icon is AirLink's logo when its icon archive is installed, otherwise
 - Nothing happens at all: check that `bin\x64\plugins\AirLink.asi` is installed (menu: "AirLink is running"),
   and look in `AirLink-asi.log` next to it and in `%APPDATA%\AirLink\logs`.
 - Errors from this mod appear once each in the CET console as `[AirLink] ...`. Please include them in a bug report.
-- Settings kept by the mod: `prefs.json` in this folder (lyrics hidden, height, size, subtitles mode, lyrics timing, Start on
-  AirLink, last station, custom icon). Delete it to reset.
-- Lyrics do not show as game subtitles: choose **Overlay** in the menu (and tell us; the game call is unverified).
+- Settings kept by the mod: `prefs.json` in this folder (lyrics hidden, height, size, subtitles mode, lyrics timing, how long a line stays, Start on
+  AirLink, last station, custom icon, singer names and colours). Delete it to reset.
+- Lyrics do not show: the menu says so when dialogue subtitles are off in the game settings.
 
 ## Licence
 `airlink_json.lua` is rxi's json.lua (MIT), the same library CET ships; its licence header is kept in the file.

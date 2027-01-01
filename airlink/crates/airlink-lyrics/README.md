@@ -6,9 +6,9 @@ Lyrics for AirLink: LRC parser, LRCLIB client, title cleaning, lookup pipeline
 Blocking API, thread-safe (`&self`), run it on a worker thread.
 
 **Every returned candidate is unconfirmed.** "Wrong lyrics are worse than none"
-(HANDOFF 3.7 rule 1) is enforced by the caller: nothing goes on the HUD until
-the aligner confirms a candidate against the audio, or the user picked it by
-hand (then call `confirm`).
+(HANDOFF 3.7 rule 1) is enforced by the caller: it shows what the aligner
+confirms against the audio, what fits by names (`names_fit`) and length, or what
+the user picked.
 
 ## API
 
@@ -16,11 +16,13 @@ hand (then call `confirm`).
 let svc = LyricsService::new(LyricsConfig::default());   // dir, use_lrclib
 let r = svc.lookup(&TrackQuery { app, title, artist, album, duration_ms });
 // r.status: Remembered | Found | Instrumental | TextOnly | NotFound | Hidden
-// r.candidates[i]: { id, lyrics, artist, title, album, duration_ms, score, origin }
+// r.candidates[i]: { id, lyrics, artist, title, album, duration_ms, score, names_fit, origin }
 // r.remembered_offset_ms / remembered_tempo / remembered_id, r.source_key, r.cleaned, r.warnings
 svc.confirm(&key, &id, offset_ms, tempo);   svc.mark_wrong(&key, &id);   svc.hide(&key);   svc.unhide(&key);
 svc.search_manual("artist", "title");        // <= 8 candidates
 svc.search_again(&key);                      // forget "no lyrics", bypass cache, rerun (needs a lookup in this session)
+lyrics.estimated(song_ms, &[(line, ms)])      // text-only lyrics: line times spread between the placed ones (never `synced`)
+svc.placed(&key, &id);   svc.keep_placed(&key, &id, &lines);   svc.sound_map(&key);   svc.keep_sound_map(&key, &bytes);
 Lyrics::parse_lrc(text).line_at(t_ms)        // -> (Option<&Line> cur, Option<&Line> next), binary search
 clean(raw_title, uploader) -> Cleaned        // artist_candidates, title, title_variants, tags
 ```
@@ -34,8 +36,9 @@ slowed ...) the duration check is replaced by a length-ratio sanity check.
 
 0. user `.lrc` file (always wins), then remembered match, then remembered "no lyrics" (< 14 days)
 1. LRCLIB `/api/get` with the metadata as given
-2. `/api/get` with cleaned names (at most 4 tries)
-3. `/api/search` with up to 5 queries (title+artist fields, "artist title", title, title variant, artist list)
+2. `/api/get` with cleaned names (at most 4 tries); "A - B" and "A / B" also read as title - artist (4 more)
+3. `/api/search` with up to 6 queries (title+artist fields, "artist title", title, 2 title variants, artist list),
+   then the title - artist reading, where both names must fit
 4. nothing: remembered as "no lyrics" (not when a network error happened)
 
 At most 12 LRCLIB requests per lookup. A 429, 5xx or transport error stops

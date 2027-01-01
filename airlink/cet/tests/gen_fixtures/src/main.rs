@@ -41,22 +41,29 @@ fn generate(dir: &PathBuf) {
             shown: true,
             status: "Synced".into(),
             can_resync: true,
+            ..Default::default()
         },
         approvals: vec![FileApproval { id: 7, label: "Bob's iPad".into(), seconds_left: 9 }],
-        settings: FileSettings { mode: "ask".into(), receiver_name: "Night City Radio".into(), password_set: true, lyrics_enabled: true, local_audio: "auto".into() },
+        settings: FileSettings { mode: "ask".into(), receiver_name: "Night City Radio".into(), password_set: true, lyrics_enabled: true, local_audio: "auto".into(), ..Default::default() },
         bridge: "Game bridge: connected (game pid 123)".into(),
         bridge_status: "connected".into(),
+        end: Some(42),
+        search: None,
+        lines: None,
     };
     let idle = FileState {
         v: FILE_VERSION,
         t_ms: 1_800_000_000_000,
         seq: 1,
         track: None,
-        lyrics: FileLyrics { cur: None, next: None, shown: false, status: "No lyrics found".into(), can_resync: false },
+        lyrics: FileLyrics { cur: None, next: None, shown: false, status: "No lyrics found".into(), can_resync: false, ..Default::default() },
         approvals: vec![],
-        settings: FileSettings { mode: "open".into(), receiver_name: "".into(), password_set: false, lyrics_enabled: false, local_audio: "auto".into() },
+        settings: FileSettings { mode: "open".into(), receiver_name: "".into(), password_set: false, lyrics_enabled: false, local_audio: "auto".into(), ..Default::default() },
         bridge: "".into(),
         bridge_status: "not_yet".into(),
+        end: Some(1),
+        search: None,
+        lines: None,
     };
     fs::write(dir.join("state_playing.json"), serde_json::to_string(&playing).unwrap()).unwrap();
     fs::write(dir.join("state_idle.json"), serde_json::to_string(&idle).unwrap()).unwrap();
@@ -66,6 +73,9 @@ fn generate(dir: &PathBuf) {
         FileCmd::Answer { id: 5, answer: Answer::Deny },
         FileCmd::Answer { id: 6, answer: Answer::Block },
         FileCmd::Resync,
+        FileCmd::PlaceLine { place: 1_800_000_000_123, line: 2, ms: Some(61_500) },
+        FileCmd::PlaceLine { place: 1_800_000_000_123, line: 0, ms: None },
+        FileCmd::PlaceClear { place: 1_800_000_000_123 },
         FileCmd::WrongLyrics,
         FileCmd::SetMode { mode: "allowlist".into() },
         FileCmd::SetPassword { password: Some("p\"w\\x".into()) },
@@ -78,6 +88,14 @@ fn generate(dir: &PathBuf) {
         FileCmd::Next,
         FileCmd::Prev,
     ];
+    // Lyrics without times: what "Place the lyrics" reads.
+    let mut place = playing.clone();
+    place.lyrics.estimated = true;
+    place.lyrics.place = Some(FilePlace { id: 1_800_000_000_123, rev: 1_800_000_000_456, bars: "--0a5f".into(), bar_ms: 500, song_ms: 200_000, at_ms: Some(59_000) });
+    let line = |ms, text: &str, mark, placed| FileLine { ms, text: text.into(), mark, placed };
+    let lines = FileLines { rev: 1_800_000_000_456, lines: vec![line(14_000, "one \"two\"", true, false), line(30_000, "\u{4e2d}", false, true)], end: 1_800_000_000_456 };
+    fs::write(dir.join("state_place.json"), serde_json::to_string(&place).unwrap()).unwrap();
+    fs::write(dir.join("lines_place.json"), serde_json::to_string(&lines).unwrap()).unwrap();
     let mut s = String::new();
     for c in &cmds {
         s.push_str(&serde_json::to_string(c).unwrap());

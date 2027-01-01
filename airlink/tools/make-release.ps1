@@ -3,9 +3,15 @@
   Builds the stripped "dist" binaries and packs the release zip into airlink\release\.
 .EXAMPLE
   .\airlink\tools\make-release.ps1            # version from the workspace Cargo.toml
+.EXAMPLE
+  .\airlink\tools\make-release.ps1 -ModOnly   # test build: only AirLink-vX-mod.zip
 #>
 [CmdletBinding()]
-param([string]$Version)
+param(
+    [string]$Version,
+    # Only the mod zip (test builds): skips the stand-alone programs and the full zip.
+    [switch]$ModOnly
+)
 
 $ErrorActionPreference = 'Stop'
 $repo = Resolve-Path (Join-Path $PSScriptRoot '..\..')
@@ -26,8 +32,10 @@ $reg = Join-Path $repo '.toolchain\cargo\registry\src'
 $env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$repo=airlink" + [char]0x1f + "--remap-path-prefix=$reg=crates.io"
 try {
     # -j 6 keeps the PC responsive (see the build-load note in the repo history).
-    cargo build --profile dist -j 6 -p airlink-app --bin airlink --bin airlink-latency --bin airlink-debug
-    if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
+    if (-not $ModOnly) {
+        cargo build --profile dist -j 6 -p airlink-app --bin airlink --bin airlink-latency --bin airlink-debug
+        if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
+    }
     cargo build --profile dist -j 6 -p airlink-asi --lib
     if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
 } finally { Pop-Location; $env:CARGO_ENCODED_RUSTFLAGS = $oldFlags }
@@ -39,7 +47,7 @@ if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
 $bin = Join-Path $ws 'target\dist'
-Copy-Item (Join-Path $bin 'airlink.exe') (Join-Path $stage 'AirLink.exe')
+if (-not $ModOnly) { Copy-Item (Join-Path $bin 'airlink.exe') (Join-Path $stage 'AirLink.exe') }
 # CET edition layout (HANDOFF 5b part 5), laid out like the game folder. AirLink.asi IS AirLink: it runs
 # inside the game process, so no AirLink.exe goes into the game folder (the stand-alone AirLink.exe in
 # the zip's root is for use without the game). Ultimate ASI Loader does not scan sub-folders.
@@ -69,8 +77,10 @@ if (Test-Path $icon) {
     New-Item -ItemType Directory -Force -Path $mod | Out-Null
     Copy-Item $icon (Join-Path $mod 'AirLink.archive')
 }
-Copy-Item (Join-Path $bin 'airlink-latency.exe') $stage
-Copy-Item (Join-Path $bin 'airlink-debug.exe') $stage
+if (-not $ModOnly) {
+    Copy-Item (Join-Path $bin 'airlink-latency.exe') $stage
+    Copy-Item (Join-Path $bin 'airlink-debug.exe') $stage
+}
 Copy-Item (Join-Path $ws 'tools\RELEASE-README.txt') (Join-Path $stage 'README.txt')
 
 # The mod download (Nexus style): unzip into the game folder, nothing else to do. bin\, archive\ and fomod\.
@@ -105,6 +115,8 @@ $dropZip = Join-Path $out "$name-mod.zip"
 Write-GameZip $drop $dropZip
 Write-Host "Mod zip (unzip into the game folder; Vortex installs it through fomod\): $dropZip"
 foreach ($old in @("$name-icon", "$name-icon.zip")) { $p = Join-Path $out $old; if (Test-Path $p) { Remove-Item -Recurse -Force $p } }
+
+if ($ModOnly) { return }
 
 $zip = Join-Path $out "$name.zip"
 if (Test-Path $zip) { Remove-Item -Force $zip }

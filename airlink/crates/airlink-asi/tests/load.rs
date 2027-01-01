@@ -3,6 +3,8 @@
 
 use airlink_app::pipe::{self, LineReader};
 use airlink_proto::{self as proto, ClientMsg};
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -58,7 +60,7 @@ fn start_host_env(dir: &Path, pipe: &str, envs: &[(&str, String)]) -> Child {
         .env("AIRLINK_PIPE", pipe)
         .envs(envs.iter().map(|(k, v)| (*k, v.as_str())))
         .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -177,4 +179,146 @@ fn another_running_airlink_is_used_instead() {
     assert!(host.try_wait().unwrap().is_none(), "the host must keep running");
     host.kill().unwrap();
     let _ = host.wait();
+}
+
+/// A host with a window and the AirPlay receiver on (loopback, not advertised), and a phone with an open
+/// audio session on it.
+struct Game {
+    host: Child,
+    phone: TcpStream,
+    port: u16,
+    data: PathBuf,
+}
+
+impl Game {
+    fn start(tag: &str) -> Game {
+        let dir = temp(tag);
+        std::fs::copy(dll_source(), dir.join("AirLink.asi")).unwrap();
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        std::fs::write(data.join("settings.json"), format!(r#"{{"version":1,"follow":"airplay","mode":"open","port":{port},"stream_port":65535}}"#)).unwrap();
+        let mut host = start_host_env(
+            &dir,
+            &unique_pipe(tag),
+            &[
+                ("AIRLINK_INPROC_TEST", "receiver".into()),
+                ("AIRLINK_DATA_DIR", data.display().to_string()),
+                ("AIRLINK_INSTANCE", format!("Local\\AirLink-asi-test-{tag}-{}", std::process::id())),
+            ],
+        );
+        writeln!(host.stdin.as_mut().unwrap(), "open").unwrap();
+        let phone = play(port);
+        std::thread::sleep(Duration::from_millis(300)); // the window has been seen
+        Game { host, phone, port, data }
+    }
+
+    fn tell(&mut self, what: &str) {
+        writeln!(self.host.stdin.as_mut().unwrap(), "{what}").unwrap();
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_dir(self.data.join("logs")).unwrap().map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap()).collect()
+    }
+
+    /// Waits until the phone notices the end of its connection; how it ended, and when.
+    fn phone_dropped(&mut self) -> (std::io::Result<usize>, Duration) {
+        let t0 = Instant::now();
+        self.phone.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        (self.phone.read(&mut [0; 16]), t0.elapsed())
+    }
+
+    fn refuses(&self) -> bool {
+        TcpStream::connect_timeout(&([127, 0, 0, 1], self.port).into(), Duration::from_millis(300)).is_err()
+    }
+
+    fn exits_within(&mut self, d: Duration) -> bool {
+        let t0 = Instant::now();
+        while self.host.try_wait().unwrap().is_none() {
+            if t0.elapsed() > d {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        println!("the process ended after {:?}", t0.elapsed());
+        true
+    }
+}
+
+impl Drop for Game {
+    fn drop(&mut self) {
+        let _ = self.host.kill();
+        let _ = self.host.wait();
+        if !std::thread::panicking() {
+            let _ = std::fs::remove_dir_all(self.data.parent().unwrap());
+        }
+    }
+}
+
+/// Connects like a phone and starts an audio session (uncompressed, not encrypted).
+fn play(port: u16) -> TcpStream {
+    assert!(wait_for(30, || TcpStream::connect(("127.0.0.1", port)).is_ok()), "no receiver");
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let sdp = "v=0\r\nm=audio 0 RTP/AVP 96\r\na=rtpmap:96 L16/44100/2\r\n";
+    for (head, body) in [("ANNOUNCE rtsp://x/1 RTSP/1.0\r\nContent-Type: application/sdp", sdp), ("SETUP rtsp://x/1 RTSP/1.0\r\nTransport: RTP/AVP/UDP;unicast;mode=record;control_port=9;timing_port=9", "")] {
+        write!(s, "{head}\r\nCSeq: 1\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut b = [0u8; 1024];
+        let n = s.read(&mut b).unwrap();
+        assert!(b[..n].starts_with(b"RTSP/1.0 200"), "{}", String::from_utf8_lossy(&b[..n]));
+    }
+    s
+}
+
+/// The game's window is gone but its process still runs: the phone is let go and cannot come back.
+#[test]
+fn the_phone_is_let_go_when_the_games_window_is_gone() {
+    let mut g = Game::start("quit");
+    g.tell("close");
+    let (end, took) = g.phone_dropped();
+    println!("window gone: the phone saw {end:?} after {took:?}");
+    assert_eq!(end.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+    assert!(took < Duration::from_millis(700), "{took:?}");
+    assert!(g.refuses());
+    assert!(wait_for(2, || g.log().contains("mdns: goodbye")), "{}", g.log());
+    assert!(g.host.try_wait().unwrap().is_none(), "the end of the game is the game's business");
+    g.tell("exit");
+    assert!(g.exits_within(Duration::from_secs(1)), "AirLink must not hold up the exit");
+}
+
+/// The game made its window anew: a quick swap goes unnoticed, after a longer one the receiver is back.
+#[test]
+fn a_new_window_brings_the_receiver_back() {
+    let mut g = Game::start("swap");
+    g.tell("close");
+    g.tell("open");
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(!g.log().contains("window is gone"), "{}", g.log());
+    g.tell("close");
+    assert_eq!(g.phone_dropped().0.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+    assert!(wait_for(2, || g.log().contains("mdns: goodbye")));
+    g.tell("open");
+    g.phone = play(g.port);
+    // And the next time it works again.
+    g.tell("close");
+    assert_eq!(g.phone_dropped().0.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+    assert!(g.refuses());
+}
+
+/// The process ends without any sign before it: Windows closes the phone's connection.
+#[test]
+fn a_process_that_just_ends_still_drops_the_phone() {
+    for how in ["exit", "terminate", "kill"] {
+        let mut g = Game::start(how);
+        if how == "kill" {
+            g.host.kill().unwrap();
+        } else {
+            g.tell(how);
+        }
+        let (end, took) = g.phone_dropped();
+        println!("{how}: the phone saw {end:?} after {took:?}");
+        assert!(took < Duration::from_secs(1), "{how}: {took:?}");
+        assert!(g.exits_within(Duration::from_secs(1)), "{how}");
+        assert!(g.refuses());
+    }
 }

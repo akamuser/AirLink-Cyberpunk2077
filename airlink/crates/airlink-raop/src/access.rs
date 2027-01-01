@@ -14,7 +14,7 @@ use crate::logx;
 use crate::rdns;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -262,26 +262,26 @@ impl Sender {
 
 /// Where MAC and host name come from. Injectable so tests need no network.
 pub trait PeerLookup: Send + Sync {
-    fn mac(&self, ip: IpAddr) -> Option<String>;
-    fn host(&self, ip: IpAddr) -> Option<String>;
+    fn mac(&self, peer: SocketAddr) -> Option<String>;
+    fn host(&self, peer: SocketAddr) -> Option<String>;
 }
 
-/// ARP + reverse mDNS. Loopback has neither.
+/// ARP / IPv6 neighbour discovery + reverse mDNS. Loopback has neither.
 pub struct SystemLookup;
 
 impl PeerLookup for SystemLookup {
-    fn mac(&self, ip: IpAddr) -> Option<String> {
-        if ip.is_loopback() {
+    fn mac(&self, peer: SocketAddr) -> Option<String> {
+        if peer.ip().is_loopback() {
             return None;
         }
-        rdns::peer_mac(ip).as_deref().and_then(normalize_mac)
+        rdns::peer_mac(peer).as_deref().and_then(normalize_mac)
     }
 
-    fn host(&self, ip: IpAddr) -> Option<String> {
-        if ip.is_loopback() {
+    fn host(&self, peer: SocketAddr) -> Option<String> {
+        if peer.ip().is_loopback() {
             return None;
         }
-        rdns::reverse_lookup(ip, Duration::from_millis(1500))
+        rdns::reverse_lookup(peer, Duration::from_millis(1500))
     }
 }
 
@@ -700,10 +700,10 @@ mod tests {
 
     struct NoLookup;
     impl PeerLookup for NoLookup {
-        fn mac(&self, _: IpAddr) -> Option<String> {
+        fn mac(&self, _: SocketAddr) -> Option<String> {
             None
         }
-        fn host(&self, _: IpAddr) -> Option<String> {
+        fn host(&self, _: SocketAddr) -> Option<String> {
             None
         }
     }

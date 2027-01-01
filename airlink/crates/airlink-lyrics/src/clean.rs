@@ -26,7 +26,7 @@ pub struct Cleaned {
     /// "with tag" search is tried first.
     pub title: String,
     /// Further forms to try, best first, never equal to `title`:
-    /// without remix/live tags, without unknown brackets, ...
+    /// without remix/live tags, without unknown brackets, a second name in another script, ...
     pub title_variants: Vec<String>,
     pub tags: Tags,
 }
@@ -228,7 +228,8 @@ fn push_unique(v: &mut Vec<String>, s: String) {
 
 fn is_symbol(c: char) -> bool {
     let u = c as u32;
-    u >= 0x1F000
+    (0x1F000..0x20000).contains(&u) // above are rare Chinese characters, and at the end invisible tags
+        || u >= 0xE0000
         || ((0x2190..=0x2BFF).contains(&u) && c != '\u{2212}')
         || (0x2600..=0x27BF).contains(&u)
         || matches!(u, 0xFE0F | 0x200D | 0x20E3 | 0x2122 | 0x00A9 | 0x00AE)
@@ -399,6 +400,33 @@ fn strip_bare_feat(seg: &str, acc: &mut Acc) -> String {
     seg.to_string()
 }
 
+/// "TaylorSwift" -> "Taylor Swift"
+fn split_camel(s: &str) -> String {
+    let mut spaced = String::new();
+    let mut prev_lower = false;
+    for c in s.chars() {
+        if c.is_uppercase() && prev_lower {
+            spaced.push(' ');
+        }
+        prev_lower = c.is_lowercase();
+        spaced.push(c);
+    }
+    spaced
+}
+
+/// Letters of `s` are all Latin, or not; `None` without letters.
+pub(crate) fn latin(s: &str) -> Option<bool> {
+    let mut letters = s.chars().filter(|c| c.is_alphabetic()).peekable();
+    letters.peek()?;
+    Some(letters.all(|c| c < '\u{250}' || ('\u{1e00}'..'\u{1f00}').contains(&c)))
+}
+
+/// `bracket` is the title once more in another script: "\u{6b4c} (Uta)", but not "\u{6b4c} (TV size)".
+fn is_second_name(title: &str, bracket: &str) -> bool {
+    const NOTES: [&str; 12] = ["ver", "version", "size", "tv", "op", "ed", "ost", "theme", "inst", "piano", "edit", "mix"];
+    matches!((latin(title), latin(bracket)), (Some(a), Some(b)) if a != b) && !toks(bracket).iter().any(|w| NOTES.contains(&w.as_str()))
+}
+
 fn clean_artist_name(s: &str) -> String {
     let mut t = s.split_whitespace().collect::<Vec<_>>().join(" ");
     let low = t.to_lowercase();
@@ -406,17 +434,7 @@ fn clean_artist_name(s: &str) -> String {
         t.truncate(t.len() - 8);
     } else if low.ends_with("vevo") && t.chars().count() > 4 {
         let base: String = t.chars().take(t.chars().count() - 4).collect();
-        // "TaylorSwiftVEVO" -> "Taylor Swift"
-        let mut spaced = String::new();
-        let mut prev_lower = false;
-        for c in base.chars() {
-            if c.is_uppercase() && prev_lower {
-                spaced.push(' ');
-            }
-            prev_lower = c.is_lowercase();
-            spaced.push(c);
-        }
-        t = spaced;
+        t = split_camel(&base); // "TaylorSwiftVEVO" -> "Taylor Swift"
     }
     for suffix in [" official youtube channel", " official channel", " - official", " official"] {
         if t.to_lowercase().ends_with(suffix) && t.len() > suffix.len() {
@@ -626,6 +644,12 @@ pub fn clean(raw_title: &str, raw_artist: Option<&str>) -> Cleaned {
     if let Some((l, _)) = &colon_split {
         add_artist(&mut artists, l);
     }
+    // A handle: LRCLIB finds "Faye Webster", not "FayeWebster".
+    if let Some(u) = uploader.as_deref().filter(|u| !u.contains(' ')).map(split_camel) {
+        if u.split(' ').all(|w| w.chars().count() >= 3) {
+            add_artist(&mut artists, &u);
+        }
+    }
     let alias: Vec<String> = artists.iter().filter(|a| a.contains('$')).map(|a| a.replace('$', "s")).collect();
     for a in alias {
         // Same fold, different spelling: LRCLIB may store either, so keep both.
@@ -655,6 +679,12 @@ pub fn clean(raw_title: &str, raw_artist: Option<&str>) -> Cleaned {
         for u in &unknown_in_title {
             no_unknown = no_unknown.replace(u.as_str(), " ");
         }
+        for u in &unknown_in_title {
+            let inner = &u[1..u.len() - 1]; // without the "()" put around it
+            if is_second_name(&no_unknown, inner) {
+                add_variant(inner.to_string());
+            }
+        }
         add_variant(no_unknown);
     }
     if let Some((l, _)) = base_title.rsplit_once(" - ") {
@@ -667,9 +697,59 @@ pub fn clean(raw_title: &str, raw_artist: Option<&str>) -> Cleaned {
     Cleaned { artist_candidates: artists, title, title_variants: variants, tags: acc.tags }
 }
 
+/// The other way to read "A - B" (and "A / B", common in Japan): title first, then the artist. `None` when
+/// the title does not have exactly two such parts or the second one is a note ("Song - Live"). The uploader
+/// plays no part in this reading.
+pub fn swapped(raw_title: &str) -> Option<Cleaned> {
+    let s = sanitize(raw_title);
+    let s = strip_track_number(strip_extension(&s));
+    let sep = if s.contains(" - ") { " - " } else { " / " };
+    let outside_brackets = extract_brackets(s).0;
+    let (a, b) = s.split_once(sep)?;
+    if outside_brackets.matches(sep).count() != 1 || b.contains(sep) || !classify(b, false).unknown {
+        return None;
+    }
+    Some(clean(&format!("{b} - {a}"), None))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_name_in_another_script_is_a_variant() {
+        let ja = "\u{30e1}\u{30ba}\u{30de}\u{30e9}\u{30a4}\u{30b6}\u{30fc}";
+        for (raw, want) in [
+            (format!("{ja} (Mesmerizer)"), vec!["Mesmerizer", ja]),
+            (format!("Mesmerizer [{ja}]"), vec![ja, "Mesmerizer"]),
+            (format!("{ja} (TV size)"), vec![ja]),
+            ("Wake Me Up (When September Ends)".into(), vec!["Wake Me Up"]),
+            ("\u{0413}\u{0440}\u{0443}\u{043f}\u{043f}\u{0430} (Gruppa)".into(), vec!["Gruppa", "\u{0413}\u{0440}\u{0443}\u{043f}\u{043f}\u{0430}"]),
+        ] {
+            assert_eq!(c(&raw, Some("Somebody")).title_variants, want, "{raw}");
+        }
+        assert_eq!(c("\u{20bb7} (Yoshi)", None).title, "\u{20bb7} (Yoshi)", "a rare character is no emoji");
+    }
+
+    #[test]
+    fn title_before_artist() {
+        let ja = "\u{30e1}\u{30ba}\u{30de}\u{30e9}\u{30a4}\u{30b6}\u{30fc}";
+        let r = swapped(&format!("{ja} (Mesmerizer) - 32ki")).unwrap();
+        assert_eq!(r.artist_candidates, ["32ki"]);
+        assert_eq!((r.title, r.title_variants), (format!("{ja} (Mesmerizer)"), vec!["Mesmerizer".to_string(), ja.to_string()]));
+        let r = swapped("KING / Kanaria (Official Video)").unwrap();
+        assert_eq!((r.artist_candidates, r.title.as_str()), (vec!["Kanaria".to_string()], "KING"));
+        for none in ["Song", "Song - Live", "Song - Remastered 2011", "Song - Skrillex Remix", "A - B - C", "Song (A - B)", "AC/DC", " - ", ""] {
+            assert!(swapped(none).is_none(), "{none:?}");
+        }
+    }
+
+    #[test]
+    fn handles_are_split_at_capitals() {
+        assert_eq!(c("In A Good Way", Some("FayeWebster")).artist_candidates, ["FayeWebster", "Faye Webster"]);
+        assert_eq!(c("In A Good Way", Some("fayewebster")).artist_candidates, ["fayewebster"]);
+        assert_eq!(c("Song", Some("McFly")).artist_candidates, ["McFly"]);
+    }
 
     fn c(t: &str, u: Option<&str>) -> Cleaned {
         clean(t, u)

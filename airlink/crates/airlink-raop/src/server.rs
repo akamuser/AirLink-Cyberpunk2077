@@ -9,23 +9,28 @@ use crate::access::{Access, Approval, ApprovalAnswer, Sender, Slot, Verdict};
 use crate::alac::Alac;
 use crate::crypto::{PacketCipher, RaopCrypto, b64_decode};
 use crate::digest;
+use crate::dacp::Remote;
 use crate::dmap::{self, TrackMeta};
 use crate::dump::{Dump, Identity};
 use crate::log;
 use crate::logx;
 use crate::rdns;
-use crate::rtp::{AudioFormat, Decoder, PcmSink, RtpSession};
+use crate::rtp::{AudioFormat, Decoder, PcmSink, RtpSession, SameDevice};
 use crate::rtsp::{self, Request, Response};
 use crate::sdp::{self, Announce, Codec};
+use std::collections::HashMap;
 use std::io::{BufReader, Write};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 pub struct Config {
     pub name: String,
     pub mac: [u8; 6],
+    /// Ask phones to send the audio to the control port (read at every SETUP). A workaround for
+    /// networks or security programs that let only that port through; off by default.
+    pub shared_port: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone)]
@@ -89,6 +94,15 @@ struct Active {
     conn_id: u64,
     stream: TcpStream,
     rtp: SharedRtp,
+    /// The phone's address, `DACP-ID` and `Active-Remote`; `None` when it did not send both.
+    remote: Option<(SocketAddr, String, String)>,
+}
+
+/// An open connection, as seen from outside its thread.
+struct Open {
+    stream: TcpStream,
+    /// Gone once the connection's thread has let go of its socket.
+    alive: Weak<()>,
 }
 
 type SharedRtp = Arc<Mutex<Option<RtpSession>>>;
@@ -97,21 +111,131 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Counts on when the receiver is started again: a connection of the closed one may still be ending,
+/// and must not be taken for a new one with the same id.
+static NEXT_CONN: AtomicU64 = AtomicU64::new(1);
+
 struct Ctx {
     cfg: Config,
     crypto: RaopCrypto,
     dump: Dump,
     events: Arc<dyn Events>,
     access: Arc<Access>,
-    next_conn: AtomicU64,
     /// The connection whose audio session is playing (id + a handle to shut it down).
     active: Mutex<Option<Active>>,
+    /// Every open connection by id; `None` once closed: no connection is taken any more.
+    conns: Mutex<Option<HashMap<u64, Open>>>,
+    /// A [`Manner`].
+    manner: AtomicU8,
+}
+
+/// How requests are answered. Anything but `Normal` is only for finding out what makes a phone let go of the
+/// speaker (`airlink-rx --let-go-test`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Manner {
+    Normal,
+    /// New sessions are refused with 453, as a Denon receiver and shairport-sync do when they are taken.
+    Refuse,
+    /// Nothing is answered any more, like a speaker without power.
+    Silent,
+}
+
+/// Ends the server from another thread: see [`Closer::close`].
+pub struct Closer {
+    ctx: Arc<Ctx>,
+    addrs: Vec<SocketAddr>,
+}
+
+/// How long the connections' threads get to let go of their sockets (normally about a millisecond).
+const RESET_WAIT: Duration = Duration::from_millis(100);
+
+impl Closer {
+    /// Stops listening, then resets every connection and ends its audio. In this order, so that a phone that
+    /// connects again at once is refused. Takes well under a second.
+    pub fn close(&self) {
+        let Some(conns) = lock(&self.ctx.conns).take() else { return };
+        for a in &self.addrs {
+            // Wakes the accept loop, which then drops its listener.
+            let ip = if a.is_ipv4() { IpAddr::V4(Ipv4Addr::LOCALHOST) } else { IpAddr::V6(Ipv6Addr::LOCALHOST) };
+            let _ = TcpStream::connect_timeout(&SocketAddr::new(ip, a.port()), Duration::from_millis(100));
+        }
+        self.end(conns);
+    }
+
+    /// Answers from now on in this manner.
+    pub fn set_manner(&self, m: Manner) {
+        self.ctx.manner.store(m as u8, Relaxed);
+    }
+
+    /// Resets every connection, but goes on listening.
+    pub fn end_connections(&self) {
+        let conns = lock(&self.ctx.conns).as_mut().map(std::mem::take);
+        self.end(conns.unwrap_or_default());
+    }
+
+    /// Stops the audio of the playing session (its UDP ports close), its connection stays.
+    pub fn end_audio(&self) {
+        let rtp = lock(&self.ctx.active).as_ref().and_then(|a| lock(&a.rtp).take());
+        drop(rtp);
+    }
+
+    /// Whether a phone has an audio session here.
+    pub fn playing(&self) -> bool {
+        lock(&self.ctx.active).is_some()
+    }
+
+    /// The remote control of the phone that is playing. Its port is looked up from now on.
+    pub fn remote(&self) -> Option<Remote> {
+        let (peer, id, token) = lock(&self.ctx.active).as_ref()?.remote.clone()?;
+        Remote::find(peer, &id, &token)
+    }
+
+    /// Ends connections with a reset: after an orderly end (FIN) our side stayed half open for as long as the
+    /// process lived. An iPhone keeps the speaker selected after either (iOS 27, 2026-12-31).
+    fn end(&self, mut conns: HashMap<u64, Open>) {
+        let n = conns.len();
+        let rtp = lock(&self.ctx.active).take().and_then(|a| lock(&a.rtp).take());
+        // Neither the resets nor the caller wait for the audio threads (0.25 s).
+        std::thread::spawn(move || drop(rtp));
+        for c in conns.values() {
+            let _ = socket2::SockRef::from(&c.stream).set_linger(Some(Duration::ZERO));
+            stop_reading(&c.stream);
+        }
+        // The reset goes out when the last handle on the socket is closed: ours, after the thread's.
+        let t0 = Instant::now();
+        loop {
+            conns.retain(|_, c| c.alive.strong_count() > 0);
+            if conns.is_empty() || t0.elapsed() > RESET_WAIT {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for c in conns.values() {
+            // Its thread is busy, for example asking the user about this phone: at least an orderly end now.
+            let _ = c.stream.shutdown(Shutdown::Both);
+        }
+        log!("rtsp: closed, {n} connection(s) ended, {} of them by a reset ({} ms)", n - conns.len(), t0.elapsed().as_millis());
+    }
+}
+
+/// Ends the wait of the thread that reads from this connection, and every later read. Nothing is sent.
+fn stop_reading(s: &TcpStream) {
+    let _ = s.shutdown(Shutdown::Read);
+    // On Windows that does not wake a read that is already waiting.
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows::Win32::Foundation::HANDLE;
+        // SAFETY: the socket is open as long as `s` is borrowed.
+        let _ = unsafe { windows::Win32::System::IO::CancelIoEx(HANDLE(s.as_raw_socket() as *mut _), None) };
+    }
 }
 
 impl Server {
     /// Binds the RTSP port, trying `port`, `port+1`, ... (macOS's own AirPlay
-    /// Receiver and others like 5000). IPv4 is required, IPv6 best effort.
-    /// With `loopback_only`, listens on 127.0.0.1 only (tests; no firewall prompt).
+    /// Receiver and others like 5000). Listens on IPv4 and IPv6 (IPv4 alone when the PC has no IPv6).
+    /// With `loopback_only`, listens on 127.0.0.1 and ::1 only (tests; no firewall prompt).
     pub fn bind(port: u16, loopback_only: bool, cfg: Config, dump: Dump, events: Arc<dyn Events>, access: Arc<Access>) -> Result<Self, String> {
         let crypto = RaopCrypto::new()?;
         crate::crypto::selftest(&crypto).map_err(|e| format!("crypto self-test failed: {e}"))?;
@@ -125,13 +249,12 @@ impl Server {
                         log!("rtsp: port {port} busy, using {p}");
                     }
                     let mut listeners = vec![v4];
-                    if !loopback_only {
-                        match TcpListener::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), p)) {
-                            Ok(v6) => listeners.push(v6),
-                            Err(e) => log!("rtsp: no IPv6 listener on {p}: {e}"),
-                        }
+                    let v6_ip = if loopback_only { Ipv6Addr::LOCALHOST } else { Ipv6Addr::UNSPECIFIED };
+                    match TcpListener::bind(SocketAddr::new(IpAddr::V6(v6_ip), p)) {
+                        Ok(v6) => listeners.push(v6),
+                        Err(e) => log!("rtsp: no IPv6 listener on {p}: {e}"),
                     }
-                    let ctx = Arc::new(Ctx { cfg, crypto, dump, events, access, next_conn: AtomicU64::new(1), active: Mutex::new(None) });
+                    let ctx = Arc::new(Ctx { cfg, crypto, dump, events, access, active: Mutex::new(None), conns: Mutex::new(Some(HashMap::new())), manner: AtomicU8::new(Manner::Normal as u8) });
                     return Ok(Self { listeners, port: p, ctx });
                 }
                 Err(e) => last_err = Some(e),
@@ -140,7 +263,11 @@ impl Server {
         Err(format!("no free RTSP port from {port}: {:?}", last_err))
     }
 
-    /// Accepts connections forever.
+    pub fn closer(&self) -> Closer {
+        Closer { ctx: self.ctx.clone(), addrs: self.listeners.iter().filter_map(|l| l.local_addr().ok()).collect() }
+    }
+
+    /// Accepts connections until [`Closer::close`].
     pub fn serve(self) {
         let mut handles = Vec::new();
         for l in self.listeners {
@@ -151,7 +278,10 @@ impl Server {
                     match stream {
                         Ok(s) => {
                             let ctx = ctx.clone();
-                            let id = ctx.next_conn.fetch_add(1, Relaxed);
+                            if lock(&ctx.conns).is_none() {
+                                break; // closed
+                            }
+                            let id = NEXT_CONN.fetch_add(1, Relaxed);
                             let _ = std::thread::Builder::new()
                                 .name(format!("rtsp#{id}"))
                                 .spawn(move || Conn::new(ctx, s, id).run());
@@ -185,6 +315,8 @@ struct Conn {
     aes: Option<([u8; 16], [u8; 16])>,
     rtp: SharedRtp,
     info: Option<SessionInfo>,
+    /// Last, so that it goes after `stream`: see [`Open`].
+    alive: Arc<()>,
 }
 
 impl Conn {
@@ -215,27 +347,37 @@ impl Conn {
             aes: None,
             rtp: Arc::default(),
             info: None,
+            alive: Arc::default(),
         }
     }
 
     fn run(mut self) {
+        match lock(&self.ctx.conns).as_mut() {
+            Some(open) => {
+                if let Ok(stream) = self.stream.try_clone() {
+                    open.insert(self.id, Open { stream, alive: Arc::downgrade(&self.alive) });
+                }
+            }
+            None => return, // closed since it was accepted
+        }
         log!("rtsp#{}: connection from {} (local {})", self.id, self.peer, self.local);
         self.ctx.dump.note(self.id, &format!("connection from {} to {}", self.peer, self.local));
         {
             let slot = self.host_name.clone();
-            let ip = self.peer.ip();
+            let peer = self.peer;
+            let ip = peer.ip();
             let id = self.id;
             let mac_slot = self.peer_mac.clone();
             let lookup = self.ctx.access.lookup().clone();
             std::thread::spawn(move || {
-                let mac = lookup.mac(ip);
+                let mac = lookup.mac(peer);
                 log!(
                     "rtsp#{id}: peer MAC for {ip}: {}{}",
                     mac.as_deref().unwrap_or("(unknown)"),
                     if mac.as_deref().is_some_and(rdns::is_private_mac) { " (private Wi-Fi address)" } else { "" }
                 );
                 mac_slot.set(mac);
-                let name = lookup.host(ip);
+                let name = lookup.host(peer);
                 log!("rtsp#{id}: reverse mDNS for {ip}: {}", name.as_deref().unwrap_or("(no answer)"));
                 slot.set(name);
             });
@@ -261,9 +403,14 @@ impl Conn {
             };
             self.ctx.dump.request(self.id, &req);
             self.identity.observe(&req);
-            let (resp, close) = match self.gate(&req) {
-                Some(denied) => denied,
-                None => self.handle(&req),
+            if self.manner(Manner::Silent) {
+                continue;
+            }
+            let (resp, close) = if req.method == "ANNOUNCE" && self.manner(Manner::Refuse) {
+                log!("rtsp#{}: ANNOUNCE refused with 453", self.id);
+                (Response::new(453, "Not Enough Bandwidth"), false)
+            } else {
+                self.gate(&req).unwrap_or_else(|| self.handle(&req))
             };
             let resp = self.finish_response(&req, resp);
             self.ctx.dump.response(self.id, &resp);
@@ -281,6 +428,10 @@ impl Conn {
         self.identity.peer_mac = self.peer_mac.get();
         self.ctx.dump.identity(&self.identity);
         log!("rtsp#{}: closed. sender: {}", self.id, self.identity.label());
+    }
+
+    fn manner(&self, m: Manner) -> bool {
+        self.ctx.manner.load(Relaxed) == m as u8
     }
 
     fn finish_response(&self, req: &Request, mut resp: Response) -> Response {
@@ -450,7 +601,15 @@ impl Conn {
             channels,
             cipher: self.aes.map(|(k, iv)| PacketCipher::new(k, iv)),
         };
-        match RtpSession::start(self.peer.ip(), cport, tport, format, sink, format!("#{}", self.id)) {
+        // Another address is the same phone when the network says it has the same MAC.
+        let (lookup, mac) = (self.ctx.access.lookup().clone(), self.peer_mac.clone());
+        let same_device: SameDevice = Arc::new(move |other| {
+            let phone = mac.get();
+            phone.is_some() && lookup.mac(other) == phone
+        });
+        let shared = self.ctx.cfg.shared_port.load(Relaxed);
+        log!("rtsp#{}: SETUP asked for {transport:?}{}", self.id, if shared { " (answering with one port for audio and control)" } else { "" });
+        match RtpSession::start(self.peer, cport, tport, format, sink, format!("#{}", self.id), same_device, shared) {
             Ok(r) => {
                 log!(
                     "rtsp#{}: SETUP {} {} Hz {} ch | ours audio {} control {} timing {} | sender control {cport} timing {tport}",
@@ -712,14 +871,19 @@ impl Conn {
             if let Some(r) = rtp {
                 r.stop();
             }
-            let _ = old.stream.shutdown(std::net::Shutdown::Both);
+            let _ = old.stream.shutdown(Shutdown::Both);
         }
     }
 
     fn register_active(&self) {
+        let ids = (self.identity.dacp_id(), self.identity.first("Active-Remote"));
+        let remote = match ids {
+            (Some(id), Some(token)) => Some((self.peer, id.to_string(), token.to_string())),
+            _ => None,
+        };
         if let Ok(c) = self.stream.try_clone() {
             *self.ctx.active.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(Active { conn_id: self.id, stream: c, rtp: self.rtp.clone() });
+                Some(Active { conn_id: self.id, stream: c, rtp: self.rtp.clone(), remote });
         }
     }
 
@@ -743,5 +907,8 @@ impl Conn {
 impl Drop for Conn {
     fn drop(&mut self) {
         self.end_session();
+        if let Some(open) = lock(&self.ctx.conns).as_mut() {
+            open.remove(&self.id);
+        }
     }
 }

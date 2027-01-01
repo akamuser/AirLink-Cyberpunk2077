@@ -24,7 +24,7 @@ use airlink_proto as proto;
 use airlink_raop::access::{Access, AccessConfig, ApprovalAnswer, Entry, SystemLookup};
 use airlink_raop::log;
 use airlink_raop::mdns::Backend;
-use airlink_raop::server::{self, Config, Server};
+use airlink_raop::server::{self, Closer, Config, Server};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -96,11 +96,21 @@ pub struct Companion {
     /// What the AirPlay receiver needs; taken when it starts. It starts only while the music source is
     /// not "PC": with PC music nothing listens on the network, so Windows Firewall never asks.
     receiver: Mutex<Option<ReceiverCtx>>,
+    /// The running receiver, with what it needs to start again.
+    running: RunningSlot,
+    /// See [`Companion::game_window`]; no receiver starts meanwhile.
+    window_gone: AtomicBool,
     /// The music-folder source (plays only while the source is the folder and the radio is tuned).
     folder: FolderPlayer,
     /// The music source as last applied (the engine's snapshot follows a moment later).
     follow: Mutex<Follow>,
+    /// The iPhone's event sink: knows when a connected phone sends no audio.
+    phone: Arc<EngineEvents>,
+    /// Audio and sync on one port (read by the receiver whenever a phone connects).
+    shared_port: Arc<AtomicBool>,
 }
+
+type RunningSlot = Arc<Mutex<Option<(Closer, ReceiverCtx)>>>;
 
 struct ReceiverCtx {
     port: u16,
@@ -192,14 +202,15 @@ impl Companion {
         let (c2, e3) = (ctl.clone(), eng.clone());
         let ipc_slot: Arc<Mutex<Option<Arc<Ipc>>>> = Arc::new(Mutex::new(None));
         let local_slot: Arc<Mutex<Option<localaudio::Runner>>> = Arc::new(Mutex::new(None));
-        let (i2, s2, l2) = (ipc_slot.clone(), stop.clone(), local_slot.clone());
+        let running = RunningSlot::default();
+        let (i2, s2, l2, r2) = (ipc_slot.clone(), stop.clone(), local_slot.clone(), running.clone());
         let gate = ExitGate::new(
             Box::new(move || {
                 s2.store(true, SeqCst);
                 if let Some(l) = lock(&l2).take() {
                     l.stop(); // closes the sound device
                 }
-                c2.withdraw(); // goodbye first: phones stop listing us
+                close_receiver(&r2, &c2);
                 if let Some(i) = lock(&i2).as_ref() {
                     i.stop();
                 }
@@ -225,7 +236,11 @@ impl Companion {
             file_ipc: Mutex::new(None),
             local_runner: local_slot,
             receiver: Mutex::new(None),
+            running,
+            window_gone: AtomicBool::new(false),
             follow: Mutex::new(st.follow),
+            phone: Arc::new(EngineEvents::new(eng.sender(), stream.clone())),
+            shared_port: Arc::new(AtomicBool::new(st.shared_port)),
             folder: FolderPlayer::start(Arc::new(EngineEvents::new(eng.sender(), stream.clone()))),
         });
         me.folder.set_shuffle(st.shuffle);
@@ -243,7 +258,7 @@ impl Companion {
                 loopback: o.loopback,
                 mac: params.mac,
                 dump_dir,
-                events: Arc::new(EngineEvents::new(eng.sender(), stream.clone())),
+                events: me.phone.clone(),
                 access,
             });
             if st.follow.wants_receiver() {
@@ -273,7 +288,8 @@ impl Companion {
             let (w1, w2) = (Arc::downgrade(&me), Arc::downgrade(&me));
             let source = Arc::new(move || match w1.upgrade() {
                 Some(m) => {
-                    let mut st = fileipc::build_state(&m.eng.snapshot(), Instant::now(), &m.ctl.name(), m.bridge_status(), m.ctl.local().mode().as_str());
+                    let snap = m.eng.snapshot();
+                    let mut st = fileipc::build_state(&snap, Instant::now(), &m.ctl.name(), m.bridge_status(), m.ctl.local().mode().as_str());
                     st.settings.receiver = m.receiver_running();
                     let f = m.folder.status();
                     st.settings.music_folder = f.dir;
@@ -281,6 +297,10 @@ impl Companion {
                     st.settings.shuffle = f.shuffle;
                     st.settings.boost_db = m.ctl.local().boost_db();
                     st.settings.auto_level = m.ctl.local().auto_level();
+                    // A paused phone sends no audio either: only say so while it claims to play.
+                    let phone_plays = *lock(&m.follow) == Follow::AirPlay && snap.track.as_ref().is_some_and(|t| t.playing);
+                    st.settings.phone_no_audio = phone_plays && m.phone.no_audio();
+                    st.settings.shared_port = m.shared_port.load(SeqCst);
                     st
                 }
                 None => Default::default(),
@@ -328,18 +348,24 @@ impl Companion {
 
     /// Starts the AirPlay receiver and its mDNS advertisement, once (later calls do nothing).
     pub fn start_receiver(&self) {
+        // Held until it runs, so that closing it cannot miss a receiver that is just starting.
+        let mut running = lock(&self.running);
+        if self.stop.load(SeqCst) || self.window_gone.load(SeqCst) {
+            return;
+        }
         let Some(rc) = lock(&self.receiver).take() else { return };
         let _ = std::fs::create_dir_all(&rc.dump_dir);
         let name = self.ctl.name();
-        let bound_port = match airlink_raop::dump::Dump::open(&rc.dump_dir) {
-            Ok(dump) => match Server::bind(rc.port, rc.loopback, Config { name: name.clone(), mac: rc.mac }, dump, rc.events, rc.access) {
+        let (bound_port, closer) = match airlink_raop::dump::Dump::open(&rc.dump_dir) {
+            Ok(dump) => match Server::bind(rc.port, rc.loopback, Config { name: name.clone(), mac: rc.mac, shared_port: self.shared_port.clone() }, dump, rc.events.clone(), rc.access.clone()) {
                 Ok(srv) => {
                     let port = srv.port;
+                    let closer = srv.closer();
                     self.receiver_bound.store(true, SeqCst);
                     self.ctl.start_advert(port);
                     log!("ready: pick {name:?} as the AirPlay speaker on the phone (port {port})");
                     let _ = std::thread::Builder::new().name("rtsp".into()).spawn(move || srv.serve());
-                    port
+                    (port, closer)
                 }
                 Err(e) => {
                     log!("AirPlay receiver could not start: {e}");
@@ -351,14 +377,30 @@ impl Companion {
                 return;
             }
         };
+        let loopback = rc.loopback;
+        *running = Some((closer, rc));
+        drop(running);
         // Firewall (read only), then say so once.
-        if !rc.loopback {
+        if !loopback {
             let fw = firewall::check(&self.exe, bound_port);
             log!("firewall: {fw:?}");
             if let Some(a) = fw.advice(&self.exe, bound_port) {
                 *lock(&self.notice) = Some(("AirLink: Windows Firewall".into(), a.chars().take(240).collect()));
             }
             *lock(&self.firewall) = fw;
+        }
+    }
+
+    /// The game's window is gone (`false`): let the phone go now, the game process may live on for a
+    /// while. It is there again (`true`, the game only made a new one): the receiver starts again.
+    pub fn game_window(&self, there: bool) {
+        self.window_gone.store(!there, SeqCst);
+        if there {
+            let f = *lock(&self.follow);
+            self.apply_follow(f);
+        } else if let Some(rc) = close_receiver(&self.running, &self.ctl) {
+            self.receiver_bound.store(false, SeqCst);
+            *lock(&self.receiver) = Some(rc);
         }
     }
 
@@ -425,6 +467,17 @@ impl Companion {
         }
         v
     }
+}
+
+/// Ends the phone's session, then tells the network that the receiver is gone.
+fn close_receiver(running: &RunningSlot, ctl: &Controller) -> Option<ReceiverCtx> {
+    let (closer, rc) = lock(running).take()?;
+    // At the same time: the process may end soon.
+    std::thread::scope(|s| {
+        s.spawn(|| ctl.withdraw());
+        closer.close();
+    });
+    Some(rc)
 }
 
 // ----------------------------------------------------------------- the pump
@@ -612,6 +665,26 @@ fn apply_file_cmd(me: &Arc<Companion>, c: proto::FileCmd) {
             me.eng.cmd(Cmd::WrongLyrics);
             Ok(())
         }
+        F::SearchLyrics { text } => {
+            me.eng.cmd(Cmd::Search(text));
+            Ok(())
+        }
+        F::PickLyrics { search, id } => {
+            me.eng.cmd(Cmd::PickResult { search, id });
+            Ok(())
+        }
+        F::AutoLyrics => {
+            me.eng.cmd(Cmd::AutoLyrics);
+            Ok(())
+        }
+        F::PlaceLine { place, line, ms } => {
+            me.eng.cmd(Cmd::PlaceLine { place, line, ms });
+            Ok(())
+        }
+        F::PlaceClear { place } => {
+            me.eng.cmd(Cmd::PlaceClear { place });
+            Ok(())
+        }
         F::SetMode { mode } => apply_set(&me.ctl, &me.eng, "mode", &serde_json::Value::String(mode)),
         F::SetPassword { password } => apply_set(&me.ctl, &me.eng, "password", &password.map_or(serde_json::Value::Null, serde_json::Value::String)),
         F::SetLocalAudio { mode } => mode.parse().map(|m| me.ctl.set_local_audio(m)),
@@ -643,6 +716,12 @@ fn apply_file_cmd(me: &Arc<Companion>, c: proto::FileCmd) {
         F::SetAutoLevel { on } => {
             me.ctl.local().set_auto_level(on);
             me.ctl.update_settings(|st| st.auto_level = on);
+            Ok(())
+        }
+        F::SetSharedPort { on } => {
+            log!("receiver: one port for audio and sync: {}; takes effect when the phone connects again", if on { "on" } else { "off" });
+            me.shared_port.store(on, SeqCst);
+            me.ctl.update_settings(|st| st.shared_port = on);
             Ok(())
         }
         F::SetShuffle { on } => {

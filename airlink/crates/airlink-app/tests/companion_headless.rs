@@ -190,6 +190,32 @@ fn quit_request_shuts_down_cleanly_within_two_seconds() {
 }
 
 #[test]
+fn quitting_ends_the_phones_connection_and_the_receiver_stays_off() {
+    use std::io::{Read, Write};
+    let r = rig("phone", 3000, Some(r#"{"mode":"open"}"#));
+    r.comp.start_receiver();
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], r.comp.ctl.port()));
+    let mut phone = std::net::TcpStream::connect(addr).unwrap();
+    phone.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    // An answer first: a connection that was not taken yet may end in either way.
+    phone.write_all(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n").unwrap();
+    let mut answer = Vec::new();
+    while !answer.ends_with(b"\r\n\r\n") {
+        let mut b = [0; 256];
+        let n = phone.read(&mut b).unwrap();
+        assert!(n > 0, "closed too early");
+        answer.extend_from_slice(&b[..n]);
+    }
+    r.comp.gate.request("test quit");
+    assert_eq!(phone.read(&mut [0; 8]).unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+    assert!(r.exited.recv_timeout(Duration::from_secs(5)).unwrap());
+    r.comp.game_window(true);
+    r.comp.start_receiver();
+    assert!(std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_err());
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+#[test]
 fn a_bridge_that_never_connected_never_closes_the_app() {
     let r = rig("never", 200, None);
     assert!(r.exited.recv_timeout(Duration::from_millis(1200)).is_err());

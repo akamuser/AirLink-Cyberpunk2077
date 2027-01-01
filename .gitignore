@@ -20,3 +20,8 @@ airlink-config.json.*
 # Launcher copy of the release exe (AirLink.exe)
 /airlink/dist/
 /airlink/release/
+
+# Logs people send for troubleshooting (names, addresses)
+airlink-20*.log
+
+__pycache__/

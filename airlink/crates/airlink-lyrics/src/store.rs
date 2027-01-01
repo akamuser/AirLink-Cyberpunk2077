@@ -4,7 +4,7 @@
 //! Layout (default `%APPDATA%\AirLink\lyrics\`):
 //! ```text
 //! <artist> - <title>.lrc          user files, always win
-//! match-memory.json               confirmed / no-lyrics / wrong / hidden per source key
+//! match-memory.json               confirmed / picked / no-lyrics / wrong / hidden per source key
 //! lrclib-cache/r-<id>.json        LRCLIB records
 //! lrclib-cache/q-<hash>.json      query -> record ids (hits and misses), only matching records
 //! saved/r-<id>.json               lyrics of confirmed songs (never pruned by count)
@@ -20,9 +20,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::lrclib::Record;
-use crate::text::fold;
+use crate::text::{fold, same_artist};
 
 pub const NO_LYRICS_RETRY_SECS: u64 = 14 * 24 * 3600;
+/// Counted up when the lookup learns to find more: songs remembered as "no lyrics" before are tried again.
+pub const SEARCH_RULES: u32 = 2;
 /// A confirmed song is re-checked against LRCLIB this often (1-2 requests).
 pub const RECHECK_SECS: u64 = 14 * 24 * 3600;
 const POSITIVE_TTL_SECS: u64 = 30 * 24 * 3600;
@@ -89,7 +91,7 @@ fn write_json<T: Serialize>(path: &Path, v: &T) -> std::io::Result<()> {
     atomic_write(path, &bytes)
 }
 
-fn fnv64(s: &str) -> u64 {
+pub(crate) fn fnv64(s: &str) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in s.bytes() {
         h ^= b as u64;
@@ -132,6 +134,22 @@ pub fn source_key_variants(app: &str, title: &str, artist: Option<&str>, duratio
     v
 }
 
+/// The same song under two source keys: equal title and artist (spacing aside), and lengths at most one bucket apart, from
+/// any app. An unknown length (it can arrive after the lookup) is only accepted from the same app, and a
+/// title without an artist could be any song.
+fn same_song(a: &str, b: &str) -> bool {
+    fn parts(k: &str) -> Option<(&str, &str, &str, Option<u64>)> {
+        let mut p = k.split('|');
+        Some((p.next()?, p.next()?, p.next()?, p.next()?.parse().ok()))
+    }
+    let (Some((app_a, title_a, artist_a, len_a)), Some((app_b, title_b, artist_b, len_b))) = (parts(a), parts(b)) else { return a == b };
+    let same_length = match (len_a, len_b) {
+        (Some(x), Some(y)) => x.abs_diff(y) <= 1,
+        _ => app_a == app_b,
+    };
+    a == b || (!artist_a.is_empty() && title_a == title_b && same_length && (artist_a == artist_b || same_artist(artist_a, artist_b)))
+}
+
 // -------------------------------------------------------------- match memory
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -157,12 +175,26 @@ impl Confirmed {
 #[serde(default)]
 pub struct NoLyrics {
     pub ts: u64,
+    /// [`SEARCH_RULES`] of the lookup that found nothing.
+    pub rules: u32,
+}
+
+/// Marks `MemEntry::confirmed` as the player's own choice and keeps what it replaced, for the way back.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Picked {
+    /// The automatic match the song had.
+    pub replaced: Option<Confirmed>,
+    /// The picked lyrics were on the `wrong` list.
+    pub was_wrong: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MemEntry {
     pub confirmed: Option<Confirmed>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub picked: Option<Picked>,
     pub no_lyrics: Option<NoLyrics>,
     pub wrong: Vec<String>,
     pub hidden: bool,
@@ -239,8 +271,14 @@ impl MatchMemory {
         }
     }
 
+    /// Remembers a match. A song with lyrics picked by hand keeps those: only their timing is updated.
     pub fn confirm(&mut self, key: &str, id: &str, offset_ms: i64, tempo: f32, now: u64) {
         let tempo = if tempo.is_finite() && tempo > 0.25 && tempo < 4.0 { tempo } else { 1.0 };
+        let pick = self.pick_of(key).map(|(k, c)| (k.to_string(), c.id.clone()));
+        if pick.as_ref().is_some_and(|(_, picked)| picked != id) {
+            return;
+        }
+        let key = pick.as_ref().map_or(key, |(k, _)| k);
         let e = self.entry(key, now);
         let id: String = id.chars().take(300).collect();
         // Re-confirming the same song (offset updates, replays) keeps its re-check date.
@@ -249,6 +287,47 @@ impl MatchMemory {
         e.no_lyrics = None;
         e.wrong.retain(|w| *w != id);
         self.save();
+    }
+
+    /// The lyrics picked by hand for this song, and the key they are stored under (another app's key when
+    /// they were picked there).
+    pub fn pick_of(&self, key: &str) -> Option<(&str, &Confirmed)> {
+        self.entries.iter().filter(|(k, e)| e.picked.is_some() && same_song(k, key)).find_map(|(k, e)| Some((k.as_str(), e.confirmed.as_ref()?)))
+    }
+
+    /// The player chose these lyrics by hand. A song has one pick: an earlier one is taken back first.
+    pub fn pick(&mut self, key: &str, id: &str, now: u64) {
+        self.take_back_pick(key);
+        let e = self.entry(key, now);
+        let replaced = e.confirmed.take();
+        let known_timing = replaced.clone().filter(|c| c.id == id);
+        e.confirmed = Some(known_timing.unwrap_or_else(|| Confirmed { id: id.to_string(), offset_ms: 0, tempo: 1.0, ts: now, checked: now }));
+        let was_wrong = e.wrong.iter().any(|w| w == id);
+        e.wrong.retain(|w| w != id);
+        e.picked = Some(Picked { replaced, was_wrong });
+        e.no_lyrics = None;
+        e.hidden = false;
+        self.save();
+    }
+
+    /// Back to automatic lyrics: the song is as it was before the pick, and is looked up again.
+    pub fn unpick(&mut self, key: &str, now: u64) {
+        self.take_back_pick(key);
+        if let Some(e) = self.entries.get_mut(key) {
+            e.no_lyrics = None;
+            e.last_used = now;
+        }
+        self.save();
+    }
+
+    fn take_back_pick(&mut self, key: &str) {
+        for (_, e) in self.entries.iter_mut().filter(|(k, e)| e.picked.is_some() && same_song(k, key)) {
+            let Some(p) = e.picked.take() else { continue };
+            let picked = std::mem::replace(&mut e.confirmed, p.replaced);
+            if p.was_wrong {
+                e.wrong.extend(picked.map(|c| c.id));
+            }
+        }
     }
 
     /// The saved lyrics were re-checked against LRCLIB now.
@@ -268,19 +347,24 @@ impl MatchMemory {
         }
     }
 
-    /// LRCLIB ids of every confirmed match (their saved lyrics must stay).
+    /// LRCLIB ids of every confirmed match, and of those a pick replaced (their saved lyrics must stay).
     pub fn confirmed_lrclib_ids(&self) -> std::collections::HashSet<i64> {
         self.entries
             .values()
-            .filter_map(|e| e.confirmed.as_ref())
+            .flat_map(|e| e.confirmed.iter().chain(e.picked.iter().filter_map(|p| p.replaced.as_ref())))
             .filter_map(|c| c.id.strip_prefix("lrclib:").and_then(|n| n.parse().ok()))
             .collect()
     }
 
     pub fn mark_wrong(&mut self, key: &str, id: &str, now: u64) {
+        // A pick made under another app's key is wrong there too.
+        if let Some(k) = self.pick_of(key).filter(|(k, c)| *k != key && c.id == id).map(|(k, _)| k.to_string()) {
+            self.mark_wrong(&k, id, now);
+        }
         let e = self.entry(key, now);
         if e.confirmed.as_ref().is_some_and(|c| c.id == id) {
             e.confirmed = None;
+            e.picked = None;
         }
         if !e.wrong.iter().any(|w| w == id) {
             e.wrong.push(id.chars().take(300).collect());
@@ -297,7 +381,7 @@ impl MatchMemory {
     }
 
     pub fn set_no_lyrics(&mut self, key: &str, now: u64) {
-        self.entry(key, now).no_lyrics = Some(NoLyrics { ts: now });
+        self.entry(key, now).no_lyrics = Some(NoLyrics { ts: now, rules: SEARCH_RULES });
         self.save();
     }
 
@@ -521,7 +605,7 @@ mod tests {
         assert_eq!(m2.get("k").unwrap().confirmed.as_ref().unwrap().offset_ms, 400);
         assert_eq!(m2.get("k").unwrap().wrong, vec!["lrclib:6"]);
         assert!(m2.get("h").unwrap().hidden);
-        assert_eq!(m2.get("n").unwrap().no_lyrics, Some(NoLyrics { ts: 103 }));
+        assert_eq!(m2.get("n").unwrap().no_lyrics, Some(NoLyrics { ts: 103, rules: SEARCH_RULES }));
         let mut m2 = m2;
         m2.mark_wrong("k", "lrclib:5", 104);
         assert!(m2.get("k").unwrap().confirmed.is_none());
@@ -560,8 +644,71 @@ mod tests {
         assert_eq!(k.confirmed.as_ref().unwrap().id, "lrclib:5");
         assert_eq!(k.confirmed.as_ref().unwrap().offset_ms, 400);
         assert_eq!(k.wrong, vec!["lrclib:6"]);
-        assert_eq!(m.get("n").unwrap().no_lyrics, Some(NoLyrics { ts: 103 }));
+        assert!(k.picked.is_none(), "an old match counts as automatic");
+        assert_eq!(m.get("n").unwrap().no_lyrics, Some(NoLyrics { ts: 103, rules: 0 }));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_pick_is_kept_apart_from_an_automatic_match_and_can_be_taken_back() {
+        let dir = temp_dir("pick");
+        let p = dir.join("match-memory.json");
+        let mut m = MatchMemory::load(p.clone());
+        m.confirm("k", "lrclib:1", 400, 1.01, 100);
+        m.mark_wrong("k", "lrclib:2", 101);
+        m.pick("k", "lrclib:2", 102);
+        // Later automatic matches do not replace it; its own timing is learned.
+        m.confirm("k", "lrclib:3", 7, 1.0, 103);
+        m.confirm("k", "lrclib:2", 250, 1.0, 104);
+        let mut m = MatchMemory::load(p.clone());
+        let e = m.get("k").unwrap();
+        assert!(e.picked.is_some() && e.wrong.is_empty());
+        assert_eq!(e.confirmed.as_ref().map(|c| (c.id.as_str(), c.offset_ms)), Some(("lrclib:2", 250)));
+        assert_eq!(m.confirmed_lrclib_ids(), [1, 2].into(), "the replaced match keeps its saved lyrics");
+        // A second pick, then back: the state from before the first one.
+        m.pick("k", "lrclib:4", 105);
+        m.set_no_lyrics("k", 106);
+        m.unpick("k", 107);
+        let m = MatchMemory::load(p);
+        let e = m.get("k").unwrap();
+        assert!(e.picked.is_none() && e.no_lyrics.is_none());
+        assert_eq!(e.confirmed.as_ref().map(|c| (c.id.as_str(), c.offset_ms)), Some(("lrclib:1", 400)));
+        assert_eq!(e.wrong, vec!["lrclib:2"], "wrong before the pick, wrong again after it");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_pick_counts_for_the_same_song_from_another_app() {
+        let key = |app: &str, artist: Option<&str>, ms: Option<u64>| source_key(app, "Song", artist, ms);
+        let phone = key("AirPlay", Some("Artist"), Some(200_000));
+        assert!(same_song(&phone, &key("Spotify.exe", Some("ARTIST"), Some(201_500))));
+        assert!(!same_song(&phone, &key("Spotify.exe", Some("Artist"), Some(230_000))), "another version");
+        assert!(!same_song(&phone, &key("Spotify.exe", Some("Other"), Some(200_000))));
+        let handle = source_key("Brave", "In A Good Way", Some("fayewebster"), Some(224_709));
+        assert!(same_song(&handle, &source_key("AirPlay", "In A Good Way", Some("Faye Webster"), Some(225_000))));
+        assert!(!same_song(&handle, &source_key("AirPlay", "In A Good Way", Some("Faye West"), Some(225_000))));
+        assert!(!same_song(&key("a", None, Some(200_000)), &key("b", None, Some(200_000))), "a bare title is not enough");
+        assert!(same_song(&phone, &key("AirPlay", Some("Artist"), None)), "the length can arrive late");
+        assert!(!same_song(&phone, &key("Spotify.exe", Some("Artist"), None)));
+
+        let pc = key("Spotify.exe", Some("Artist"), Some(200_000));
+        let mut m = MatchMemory::transient();
+        m.pick(&phone, "lrclib:1", 1);
+        assert_eq!(m.pick_of(&pc).map(|(k, c)| (k, c.id.as_str())), Some((phone.as_str(), "lrclib:1")));
+        // Learned timing goes to the pick, not into an automatic match of the other app.
+        m.confirm(&pc, "lrclib:1", 300, 1.0, 2);
+        assert!(m.get(&pc).is_none());
+        assert_eq!(m.pick_of(&pc).unwrap().1.offset_ms, 300);
+        // One pick per song: the newest, and going back drops it everywhere.
+        m.pick(&pc, "lrclib:2", 3);
+        assert_eq!(m.pick_of(&phone).unwrap().1.id, "lrclib:2");
+        m.unpick(&phone, 4);
+        assert!(m.pick_of(&phone).is_none() && m.pick_of(&pc).is_none());
+        // Wrong is wrong for both.
+        m.pick(&phone, "lrclib:5", 5);
+        m.mark_wrong(&pc, "lrclib:5", 6);
+        assert!(m.pick_of(&pc).is_none());
+        assert!([&phone, &pc].iter().all(|k| m.get(k).unwrap().wrong == ["lrclib:5"]));
     }
 
     #[test]

@@ -1,4 +1,4 @@
--- AirLink (CET edition): lyrics HUD, menu, approval pop-up and car-radio glue for AirLink.exe.
+-- AirLink (CET edition): lyrics, menu, approval pop-up and car-radio glue for AirLink.exe.
 -- AirLink.exe talks to this mod through three files in this folder (HANDOFF 5b part 2):
 --   state.json (AirLink -> here), cmd.jsonl (here -> AirLink), game.json (here -> AirLink).
 -- Rules: no CET/game error may escape (every callback is pcall-wrapped, errors logged once), and every
@@ -8,9 +8,23 @@ local core = require("airlink_core")
 -- The station-list entry is optional: if the module fails to load, the hotkey still works.
 local radio_ok, radio = pcall(require, "airlink_radio")
 if not radio_ok then print("[AirLink] airlink_radio failed to load: " .. tostring(radio)) radio = nil end
--- Lyrics as the game's own subtitles; optional, the ImGui overlay is the fallback.
+-- Lyrics as the game's own subtitles; without them there are no lyrics on screen.
 local subs_ok, subs = pcall(require, "airlink_subs")
 if not subs_ok then print("[AirLink] airlink_subs failed to load: " .. tostring(subs)) subs = nil end
+-- The singer's name and colours in the lyrics; optional.
+local singer_ok, singer = pcall(require, "airlink_singer")
+if not singer_ok then print("[AirLink] airlink_singer failed to load: " .. tostring(singer)) singer = nil end
+-- Fonts for lyrics in other scripts (Japanese, Cyrillic, ...); optional.
+local fonts_ok, fonts = pcall(require, "airlink_fonts")
+if not fonts_ok then print("[AirLink] airlink_fonts failed to load: " .. tostring(fonts)) fonts = nil end
+
+-- "Search lyrics" in the menu; optional.
+local search_ok, search = pcall(require, "airlink_search")
+if not search_ok then print("[AirLink] airlink_search failed to load: " .. tostring(search)) search = nil end
+
+-- "Place the lyrics" in the menu (a sound map for lyrics without times); optional.
+local place_ok, place = pcall(require, "airlink_place")
+if not place_ok then print("[AirLink] airlink_place failed to load: " .. tostring(place)) place = nil end
 
 -- CET provides the rxi `json` global (scripts/json/json.lua, used by RadioExt without a require).
 -- Fall back to the bundled copy so the mod also works if that ever changes.
@@ -26,7 +40,8 @@ if type(JSON) ~= "table" or type(JSON.decode) ~= "function" then
 end
 
 local FILE_STATE, FILE_CMD, FILE_GAME, FILE_PREFS = "state.json", "cmd.jsonl", "game.json", "prefs.json"
-local READ_EVERY_MS, GAME_EVERY_MS, VEHICLE_EVERY_MS = 100, 500, 250
+local READ_EVERY_MS, GAME_EVERY_MS, VEHICLE_EVERY_MS = 100, 1000, 250
+local REOPEN_MS = 2000       -- state.json did not change for this long (AirLink writes every second): open it again
 
 -- Game settings vars (same ones RadioExt reads): group "/audio/volume", names below, integers 0..100.
 local AUTO_DELAY_MS = 1200   -- after getting in: let the game start its own radio first
@@ -34,24 +49,28 @@ local GRACE_MS = 4000        -- after tuning: a vanilla radio that comes back on
 local VOL_GROUP, VOL_MASTER, VOL_CAR_RADIO, VOL_POCKET_RADIO = "/audio/volume", "MasterVolume", "CarRadioVolume", "RadioportVolume"
 local HANDOVER_MS = 2500     -- after getting out: how long the game gets to hand the radio to the pocket radio
 local POCKET_GRACE_MS = 1500 -- after tuning on foot: the pocket radio's own events are not read as the player's choice
+local HIDE_REST_MS = 700     -- "Hide each line after": a typed number is used and saved after this rest
+local SUB_RETRY_MS = 5000    -- after a failed subtitle call: the next try
 local POCKET_AUTO_MS = 600   -- after the pocket radio is switched on: let it finish starting before opening on AirLink
 
 local AL = {
     clock = 0,                 -- local monotonic ms (sum of onUpdate deltas)
     model = core.new_model(function(t) return JSON.decode(t) end),
     game = { in_vehicle = false, tuned = false, pocket = false, radio_volume = 100, master_volume = 100 },
-    prefs = { hide_lyrics = false, hud_y = 0.74, hud_scale = 1.0,
-              subtitles = "game",          -- game | overlay | off
+    prefs = { hide_lyrics = false,
+              subtitles = "game",          -- game | off
+              line_hide = true, line_hide_s = core.LINE_HIDE_DEFAULT, -- take each lyric line down after this time
               lyrics_offset_ms = core.LYRICS_OFFSET_DEFAULT, -- game lyrics timing, negative = earlier
               start_on_airlink = true,     -- tune AirLink on every vehicle entry
               last_airlink = false,        -- AirLink was the last station the player used
-              custom_icon = true },        -- use the archive's logo when it is installed
+              custom_icon = true,          -- use the archive's logo when it is installed
+              singer = {} },               -- names and colours (airlink_singer.lua)
     timers = {},                -- { at = ms, fn = function } (one-shot delays, run from onUpdate)
     auto_pending = false, auto_after = 0, auto_suppressed = false,
     pk = { on = nil, station = nil },   -- last seen pocket radio state (on foot)
     pk_after = nil, pk_suppressed = false, pk_seen = false,   -- pocket auto-connect timer, a vanilla pick, "our station index was seen"
     handover_until = nil,               -- got out of a tuned vehicle: waiting for the pocket radio to take over
-    sub_failed = false,         -- the native subtitle path raised: lyrics go to the overlay
+    sub_failed = nil,           -- when a subtitle call last raised (clock); nil once a line went through
     overlay = false,
     show_menu = false,
     dismissed = false,         -- the user closed the menu window with its X while the overlay was open
@@ -62,6 +81,7 @@ local AL = {
     prefs_dirty = false,
     ui = { password = "", name = "", name_loaded = false },
     no_pivot = false, w = {}, paused_ok = true,
+    search = search and search.new(),
 }
 
 -- ---------------------------------------------------------------- safety helpers
@@ -97,7 +117,38 @@ local function read_file(name)
     return s
 end
 
+-- state.json stays open: in the game every io.open costs about 1 ms on the main thread (CET switches folders and
+-- checks the path; the virus scanner adds more after a change), a read of the open file a few microseconds.
+-- AirLink rewrites the file in place. Unbuffered, or the C library would hand out its old buffer again.
+local STATE_MAX = 65536
+local sf, sf_raw, sf_at = nil, nil, 0
+local function close_state()
+    if sf then pcall(sf.close, sf) end
+    sf, sf_raw = nil, nil
+end
+local function read_state(now)
+    if not sf then
+        sf = io.open(FILE_STATE, "rb")
+        if not sf then return nil end
+        sf_raw, sf_at = nil, now
+        pcall(sf.setvbuf, sf, "no")
+    end
+    local ok, s = pcall(function()
+        sf:seek("set", 0)
+        local a = sf:read(STATE_MAX)
+        if a and #a == STATE_MAX then a = a .. (sf:read("*a") or "") end
+        return a
+    end)
+    if not ok then close_state() return nil end
+    if s ~= sf_raw then sf_raw, sf_at = s, now
+    elseif now - sf_at >= REOPEN_MS then close_state() end
+    if not s or not s:find("%S") then return nil end -- blank: AirLink stopped
+    return s
+end
+
 -- Binary modes ("ab"/"wb"): Windows text mode would turn "\n" into "\r\n" in the file.
+if place then AL.place = place.new(read_file, function(t) return JSON.decode(t) end) end
+
 local function append_line(name, line)
     local f = io.open(name, "ab")
     if not f then return false end
@@ -141,21 +192,23 @@ local function load_prefs()
     local ok, p = pcall(JSON.decode, raw)
     if not ok or type(p) ~= "table" then return end
     if type(p.hide_lyrics) == "boolean" then AL.prefs.hide_lyrics = p.hide_lyrics end
-    if type(p.hud_y) == "number" then AL.prefs.hud_y = math.max(0.3, math.min(0.95, p.hud_y)) end
-    if type(p.hud_scale) == "number" then AL.prefs.hud_scale = math.max(0.6, math.min(2.5, p.hud_scale)) end
-    if core.SUB_MODES[p.subtitles] then AL.prefs.subtitles = p.subtitles end
+    if p.subtitles == "off" then AL.prefs.subtitles = "off" end -- anything else, also "overlay" (older versions): on
+    if type(p.line_hide) == "boolean" then AL.prefs.line_hide = p.line_hide end
+    AL.prefs.line_hide_s = core.line_hide_s(p.line_hide_s) or AL.prefs.line_hide_s
     if type(p.lyrics_offset_ms) == "number" then AL.prefs.lyrics_offset_ms = core.lyrics_offset(p) end
     for _, k in ipairs({ "start_on_airlink", "last_airlink", "custom_icon" }) do
         if type(p[k]) == "boolean" then AL.prefs[k] = p[k] end
     end
+    if type(p.singer) == "table" then AL.prefs.singer = p.singer end
 end
 
 local function save_prefs()
     write_file(FILE_PREFS, core.encode_flat({
-        "hide_lyrics", AL.prefs.hide_lyrics, "hud_y", AL.prefs.hud_y, "hud_scale", AL.prefs.hud_scale,
+        "hide_lyrics", AL.prefs.hide_lyrics,
         "subtitles", AL.prefs.subtitles, "start_on_airlink", AL.prefs.start_on_airlink,
         "last_airlink", AL.prefs.last_airlink, "custom_icon", AL.prefs.custom_icon,
-        "lyrics_offset_ms", AL.prefs.lyrics_offset_ms }))
+        "lyrics_offset_ms", AL.prefs.lyrics_offset_ms, "line_hide", AL.prefs.line_hide,
+        "line_hide_s", AL.prefs.line_hide_s, "singer", AL.prefs.singer }))
     AL.prefs_dirty = false
 end
 
@@ -480,24 +533,42 @@ local function lyrics_audible(s)
         playing = s ~= nil and s.track ~= nil and s.track.playing == true })
 end
 
-local function sub_route() return core.subtitle_route(AL.prefs.subtitles, AL.sub_failed or not subs) end
+local function install_singer()
+    AL.fonts = fonts and fonts.new(fonts.native_backend(), log_once)
+    if not (singer and subs) then return end
+    AL.singer = singer.new(AL.prefs.singer, singer.new_tint(singer.native_backend(), subs.is_own_id, log_once,
+        AL.fonts))
+    AL.prefs.singer = AL.singer.store
+end
+
+local function update_singer(now)
+    local s = state()
+    if AL.singer:tick(now, s and s.track, AL.sub and AL.sub.shown or 0) then AL.prefs_dirty = true end
+end
 
 local function update_subtitles()
     if not subs then return end
     if not AL.sub then AL.sub = subs.new(subs.native_backend()) end
-    local text, who, key = nil, nil, nil
-    if sub_route() == "native" then
+    AL.sub:age(AL.clock, core.line_hide_ms(AL.prefs))
+    local text, who, key, artist = nil, nil, nil, nil
+    if AL.prefs.subtitles ~= "off" and not (AL.sub_failed and AL.clock - AL.sub_failed < SUB_RETRY_MS) then
         local s = state()
         if s and lyrics_audible(s) and try("player", player) and not game_paused() then
             text, key = core.sub_line(s, AL.prefs, AL.clock - AL.model.recv_local)
-            who = core.speaker_name(s.track)
+            artist = core.speaker_name(s.track)
+            who = AL.singer and AL.singer.look.name or artist
+            if AL.fonts then
+                text, who = AL.fonts:text(text, "line"), AL.fonts:text(who, "name")
+            end
         end
     end
-    local ok, err = AL.sub:set(text, who, nil, nil, key)
+    local ok, err = AL.sub:set(text, who, artist, nil, key)
     if not ok then
-        AL.sub_failed = true
+        AL.sub_failed = AL.clock
         log_once("native subtitles", err)
         AL.sub:clear()
+    elseif text then
+        AL.sub_failed = nil
     end
 end
 
@@ -516,7 +587,7 @@ local function on_update(delta)
 
     if now >= AL.next_read then
         AL.next_read = now + READ_EVERY_MS
-        AL.model:feed(read_file(FILE_STATE), now)
+        AL.model:feed(read_state(now), now)
     end
     if now >= AL.next_vehicle then
         AL.next_vehicle = now + VEHICLE_EVERY_MS
@@ -524,17 +595,23 @@ local function on_update(delta)
     end
     if now >= AL.next_game then
         AL.next_game = now + GAME_EVERY_MS
-        write_game(true)          -- about twice a second
+        write_game(true)          -- once a second (AirLink wants it at least every 5 s)
     elseif AL.last_game_json == nil then
         write_game(true)          -- set_tuned asked for an immediate write
     else
         write_game(false)         -- only if something changed (e.g. got out of the vehicle)
     end
+    if AL.singer then try("singer", update_singer, now) end
     try("subtitles", update_subtitles)
     -- The boost slider sends once it rests for a moment (not every frame while dragging).
     if AL.ui.boost_pending and now - (AL.ui.boost_at or 0) >= 150 then
         if state() then send(core.cmd.set_boost(AL.ui.boost_pending)) end
         AL.ui.boost_pending = nil
+    end
+    -- A typed number of seconds counts once the player rests, so "12" is not first taken as "1".
+    if AL.ui.hide_s and now - AL.ui.hide_at >= HIDE_REST_MS then
+        set_pref("line_hide_s", core.line_hide_s(AL.ui.hide_s) or AL.prefs.line_hide_s)
+        AL.ui.hide_s = nil
     end
     if AL.prefs_dirty and now > 0 then save_prefs() end
 end
@@ -616,47 +693,6 @@ local function display_size()
     return w, h
 end
 
--- ---------------------------------------------------------------- HUD lyrics line
-
-local function draw_hud()
-    if sub_route() ~= "overlay" then return end
-    local s = state()
-    if not lyrics_audible(s) then return end
-    local cur, nxt = core.hud_now(s, AL.prefs, AL.clock - AL.model.recv_local)
-    if not cur then return end
-    if not try("player", player) then return end -- main menu / loading
-    if game_paused() then return end
-
-    local dw, dh = display_size()
-    local scale = AL.prefs.hud_scale
-    local cs, ns = 1.7 * scale, 1.15 * scale
-    local max_w = dw * 0.56
-    local function m_cur(t) return (ImGui.CalcTextSize(t)) * cs end
-    local function m_nxt(t) return (ImGui.CalcTextSize(t)) * ns end
-    local l1 = core.wrap_text(cur, max_w, m_cur, 2)
-    local l2 = nxt and core.wrap_text(nxt, max_w, m_nxt, 1) or {}
-    if #l1 == 0 then return end
-    local widest, pad = 0, 14
-    for _, t in ipairs(l1) do widest = math.max(widest, m_cur(t)) end
-    for _, t in ipairs(l2) do widest = math.max(widest, m_nxt(t)) end
-
-    place("hud", dw * 0.5, dh * AL.prefs.hud_y, 0.5, 1.0)
-    ImGui.SetNextWindowBgAlpha(0.30)
-    local f = flags("NoTitleBar", "NoResize", "NoMove", "NoScrollbar", "NoCollapse", "NoSavedSettings",
-        "NoInputs", "NoFocusOnAppearing", "NoNav", "AlwaysAutoResize")
-    window("##AirLinkHud", nil, f, function()
-        AL.w.hud = ImGui.GetWindowWidth()
-        local function line(t, sc, m, r, g, b, a)
-            ImGui.SetWindowFontScale(sc)
-            ImGui.SetCursorPosX(pad + (widest - m(t)) / 2)
-            ImGui.TextColored(r, g, b, a, t)
-        end
-        for _, t in ipairs(l1) do line(t, cs, m_cur, 1, 1, 1, 1) end
-        for _, t in ipairs(l2) do line(t, ns, m_nxt, 0.78, 0.78, 0.82, 0.65) end
-        ImGui.SetWindowFontScale(1.0)
-    end)
-end
-
 -- ---------------------------------------------------------------- approval pop-up
 
 local function draw_approval()
@@ -722,6 +758,22 @@ local function draw_iphone_settings(st, interactive)
     AL.ui.name = ImGui.InputText("##alname", AL.ui.name, 64) or AL.ui.name
     ImGui.SameLine()
     if ImGui.Button("Apply") then send(core.cmd.set_name(AL.ui.name)) end
+    local one, pressed = ImGui.Checkbox("One port for sound (try it if the iPhone has no sound)", st.shared_port == true)
+    if pressed then send(core.cmd.set_shared_port(one)); say("Now disconnect the iPhone from AirLink and pick it again", 8) end
+    if ImGui.IsItemHovered() then ImGui.SetTooltip("For networks that let song info through but not the sound. Leave it off if everything works.") end
+end
+
+-- CET shows "?" for scripts its own font setting does not cover; asked once per state.
+local function draw_font_hint(s)
+    if AL.hint_for ~= s then
+        local texts = { tostring(s.track.title), tostring(s.track.artist) }
+        for _, h in ipairs(s.search and type(s.search.hits) == "table" and s.search.hits or {}) do
+            texts[#texts + 1] = tostring(h.title) .. tostring(h.artist)
+        end
+        AL.hint_for, AL.hint = s, nil
+        AL.hint = fonts.cet_font_hint(table.concat(texts))
+    end
+    if AL.hint then grey('Seeing "?"? In CET\'s config.json set font > language to "' .. AL.hint .. '".') end
 end
 
 local function draw_menu_body(s, interactive)
@@ -769,6 +821,11 @@ local function draw_menu_body(s, interactive)
     else
         if st.receiver then
             grey("On the iPhone: Control Center > AirPlay > " .. tostring(st.receiver_name))
+            if st.phone_no_audio then
+                warn("iPhone connected, but no sound is arriving.")
+                grey(st.shared_port and "Try: restart the iPhone, turn off VPNs."
+                    or "Try: iPhone settings > One port for sound, then reconnect.")
+            end
         else
             grey("Starting the AirPlay receiver...")
         end
@@ -817,9 +874,9 @@ local function draw_menu_body(s, interactive)
     ImGui.Separator()
     if interactive then
         ImGui.Text("Lyrics")
-        for _, m in ipairs({ { "game", "Subtitles" }, { "overlay", "Overlay" }, { "off", "Off" } }) do
+        for _, m in ipairs({ { "game", "Subtitles" }, { "off", "Off" } }) do
             if ImGui.RadioButton(m[2] .. "##sub", AL.prefs.subtitles == m[1]) and AL.prefs.subtitles ~= m[1] then
-                set_pref("subtitles", m[1]); AL.sub_failed = false -- a manual choice retries the native path
+                set_pref("subtitles", m[1]); AL.sub_failed = nil -- a manual choice tries again at once
             end
             ImGui.SameLine()
         end
@@ -828,24 +885,34 @@ local function draw_menu_body(s, interactive)
         ImGui.Text("Lyrics: " .. AL.prefs.subtitles)
     end
     if AL.prefs.hide_lyrics then warn("Hidden with the hotkey") end
-    if AL.prefs.subtitles == "game" and AL.sub_failed then
-        warn("Game subtitles failed: using the overlay")
+    if AL.prefs.subtitles == "game" and (AL.sub_failed or not subs) then
+        warn("The game's subtitles do not take the lyrics (see AirLink.log)")
     elseif AL.prefs.subtitles == "game" and AL.sub_setting_off == true then
         warn("Dialogue subtitles are off in the game settings")
-        ImGui.Text("(Settings > Accessibility > Subtitles). Or pick Overlay.")
+        ImGui.Text("(Settings > Accessibility > Subtitles).")
     end
     if interactive and AL.prefs.subtitles ~= "off" then
         local o, ochanged = ImGui.SliderInt("Timing (ms)", AL.prefs.lyrics_offset_ms,
             core.LYRICS_OFFSET_MIN, core.LYRICS_OFFSET_MAX)
         if ochanged then AL.prefs.lyrics_offset_ms = core.lyrics_offset({ lyrics_offset_ms = o }); AL.prefs_dirty = true end
         if ImGui.IsItemHovered() then ImGui.SetTooltip("Negative = lyrics earlier. Default -1000.") end
-        if sub_route() == "overlay" then
-            local v, changed = ImGui.SliderFloat("Height", AL.prefs.hud_y, 0.3, 0.95, "%.2f")
-            if changed then AL.prefs.hud_y = v; AL.prefs_dirty = true end
-            v, changed = ImGui.SliderFloat("Size", AL.prefs.hud_scale, 0.6, 2.5, "%.2f")
-            if changed then AL.prefs.hud_scale = v; AL.prefs_dirty = true end
+        local hide, hpressed = ImGui.Checkbox("Hide each line after", AL.prefs.line_hide)
+        if hpressed then set_pref("line_hide", hide) end
+        if AL.prefs.line_hide then
+            ImGui.SameLine()
+            ImGui.SetNextItemWidth(ImGui.GetFontSize() * 8)
+            local s_, edited = ImGui.InputFloat("seconds", AL.ui.hide_s or AL.prefs.line_hide_s, 0.5, 1, "%.1f")
+            if edited then AL.ui.hide_s, AL.ui.hide_at = s_, AL.clock end
         end
         if t and ImGui.Button("Wrong lyrics") then act("wrong_lyrics") end
+        if t and AL.search then try("search menu", AL.search.draw, AL.search, s, send) end
+        if t and AL.place then
+            try("place menu", AL.place.draw, AL.place, s, AL.clock, AL.clock - AL.model.recv_local, AL.prefs, send, try)
+        end
+        if t and fonts then try("font hint", draw_font_hint, s) end
+        if AL.singer then
+            try("singer menu", AL.singer.draw, AL.singer, core.speaker_name(t), subs ~= nil and not AL.sub_failed and AL.sub_setting_off ~= true)
+        end
     end
 
     -- Radio
@@ -886,7 +953,6 @@ end
 
 local function on_draw()
     if not AL.ready then return end
-    try("hud", draw_hud)
     try("approval", draw_approval)
     try("menu", draw_menu)
 end
@@ -896,6 +962,7 @@ end
 registerForEvent("onInit", guard("onInit", function()
     load_prefs()
     install_radio_list()
+    install_singer()
     -- Start from a clean slate: not tuned, and tell AirLink.
     write_game(true)
     AL.ready = true
@@ -907,9 +974,11 @@ registerForEvent("onOverlayOpen", guard("onOverlayOpen", function() AL.overlay, 
 registerForEvent("onOverlayClose", guard("onOverlayClose", function() AL.overlay = false end))
 registerForEvent("onShutdown", guard("onShutdown", function()
     AL.game.in_vehicle, AL.game.tuned, AL.game.pocket = false, false, false
+    if AL.singer then AL.singer.tint:release() end -- no changed widget stays behind without the hook's memory
     if AL.sub then AL.sub:clear() end
     write_game(true)
     if state() then append_line(FILE_CMD, core.cmd.tuned(false)) end
+    close_state()
 end))
 
 -- registerInput (not registerHotkey): a hotkey does not fire while a game key such as W is held.

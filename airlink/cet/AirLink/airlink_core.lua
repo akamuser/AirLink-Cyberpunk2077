@@ -3,7 +3,7 @@
 --   * state.json parsing, staleness and position extrapolation
 --   * cmd.jsonl line encoding (byte-identical to what serde_json writes for airlink-proto::FileCmd)
 --   * game.json encoding, volume normalisation
---   * lyrics line wrapping, HUD / approval view decisions, tune rules
+--   * which lyric line is due, approval view decisions, tune rules
 local M = {}
 
 M.STALE_MS = 3000        -- state.json older than this: AirLink is not running (HANDOFF 5b part 2)
@@ -21,6 +21,7 @@ function M.quote(s)
     return '"' .. s .. '"'
 end
 
+local enc_table
 local function enc_value(v)
     local t = type(v)
     if v == M.NULL then return "null" end
@@ -28,10 +29,24 @@ local function enc_value(v)
     if t == "boolean" then return v and "true" or "false" end
     if t == "number" then
         if v ~= v or v == math.huge or v == -math.huge then return "0" end
-        if v == math.floor(v) and math.abs(v) < 1e15 then return string.format("%d", v) end
+        if v == math.floor(v) and math.abs(v) < 1e15 then return string.format("%.0f", v + 0) end -- %d: 32 bits in some Lua builds
         return string.format("%.14g", v)
     end
+    if t == "table" then return enc_table(v) end
     error("cannot encode " .. t)
+end
+
+-- A nested value: { x, y, ... } is an array, anything else an object (string keys, sorted).
+function enc_table(v)
+    local parts, keys = {}, {}
+    if #v > 0 then
+        for i, x in ipairs(v) do parts[i] = enc_value(x) end
+        return "[" .. table.concat(parts, ",") .. "]"
+    end
+    for k in pairs(v) do keys[#keys + 1] = k end
+    table.sort(keys)
+    for i, k in ipairs(keys) do parts[i] = M.quote(k) .. ":" .. enc_value(v[k]) end
+    return "{" .. table.concat(parts, ",") .. "}"
 end
 
 -- list = { "key1", value1, "key2", value2, ... } keeps the key order (serde writes fields in declaration order).
@@ -97,6 +112,7 @@ function M.cmd.set_boost(db)
     return M.encode_flat({ "t", "set_boost", "db", db }) .. "\n"
 end
 function M.cmd.set_auto_level(on) return M.encode_flat({ "t", "set_auto_level", "on", on and true or false }) .. "\n" end
+function M.cmd.set_shared_port(on) return M.encode_flat({ "t", "set_shared_port", "on", on and true or false }) .. "\n" end
 function M.cmd.set_shuffle(on) return M.encode_flat({ "t", "set_shuffle", "on", on and true or false }) .. "\n" end
 function M.cmd.tuned(on) return M.encode_flat({ "t", "tuned", "on", on and true or false }) .. "\n" end
 for _, k in ipairs({ "resync", "wrong_lyrics", "pause", "play", "next", "prev" }) do
@@ -134,6 +150,7 @@ function M.parse_state(text, decode)
     if not ok or type(s) ~= "table" then return nil, "bad json" end
     if type(s.t_ms) ~= "number" then return nil, "no t_ms" end
     if type(s.v) == "number" and s.v > 1 then return nil, "unsupported version" end
+    if s["end"] ~= nil and s["end"] ~= s.seq then return nil, "half-written" end -- rewritten in place while we read
     local out = {
         v = s.v or 1, t_ms = s.t_ms, seq = tonumber(s.seq) or 0,
         track = nil,
@@ -142,6 +159,7 @@ function M.parse_state(text, decode)
         bridge_status = type(s.bridge_status) == "string" and s.bridge_status or "",
     }
     if type(s.track) == "table" then out.track = s.track end
+    if type(s.search) == "table" then out.search = s.search end -- airlink_search.lua
     for _, a in ipairs(tbl(s.approvals)) do
         if type(a) == "table" and type(a.id) == "number" then
             out.approvals[#out.approvals + 1] = { id = a.id, label = tostring(a.label or "?"), seconds_left = tonumber(a.seconds_left) or 0 }
@@ -215,17 +233,15 @@ end
 
 function Model:mark_answered(id) self.answered[id] = true end
 
--- ---------------------------------------------------------------- HUD
+-- ---------------------------------------------------------------- lyric lines
 
--- cur/next to show on the HUD, or nil.
-function M.hud_lines(state, prefs)
+-- The current line, or nil when no lyrics are to be shown.
+function M.cur_line(state, prefs)
     if not state or prefs.hide_lyrics then return nil end
     local l = state.lyrics
     if not l.shown or state.settings.lyrics_enabled == false then return nil end
     if type(l.cur) ~= "string" or l.cur:match("^%s*$") then return nil end
-    local nxt = l.next
-    if type(nxt) ~= "string" or nxt:match("^%s*$") then nxt = nil end
-    return l.cur, nxt
+    return l.cur
 end
 
 -- How early a subtitle line is sent before its time: covers the game's delayed blackboard listener and the
@@ -262,57 +278,28 @@ function M.sub_line(state, prefs, age_ms)
     if next_due(state, age_ms, M.SUB_LEAD_MS - M.lyrics_offset(prefs)) then
         return l.next, l.next_ms
     end
-    local cur = M.hud_lines(state, prefs)
+    local cur = M.cur_line(state, prefs)
     if not cur then return nil end
     return cur, (type(l.cur_ms) == "number") and l.cur_ms or cur
 end
 
--- The overlay's two lines (current, next) with the player's offset applied the same way.
-function M.hud_now(state, prefs, age_ms)
-    local cur, nxt = M.hud_lines(state, prefs)
-    if not cur then return nil end
-    if next_due(state, age_ms, -M.lyrics_offset(prefs)) then return nxt, nil end
-    return cur, nxt
+-- "Hide each line after": seconds, one decimal.
+M.LINE_HIDE_DEFAULT, M.LINE_HIDE_MIN, M.LINE_HIDE_MAX = 3, 1, 30
+
+-- A usable number of seconds, or nil.
+function M.line_hide_s(v)
+    v = tonumber(v)
+    if not v or v ~= v then return nil end
+    return math.floor(math.max(M.LINE_HIDE_MIN, math.min(M.LINE_HIDE_MAX, v)) * 10 + 0.5) / 10
 end
+
+-- How long a lyric line stays up at most, in ms; nil: until the next line.
+function M.line_hide_ms(prefs) return prefs.line_hide and prefs.line_hide_s * 1000 or nil end
 
 -- Should lyrics be on screen at all? Only while AirLink is what the player hears: tuned, in a vehicle or on
 -- the pocket radio, and the song is playing. c = { tuned, in_vehicle, pocket, playing }
 function M.lyrics_audible(c)
     return c.tuned == true and (c.in_vehicle == true or c.pocket == true) and c.playing == true
-end
-
--- Greedy word wrap into at most max_lines lines no wider than max_w; the last line gets "..." if cut.
--- measure(text) -> pixel width.
-function M.wrap_text(text, max_w, measure, max_lines)
-    max_lines = max_lines or 2
-    local words = {}
-    for w in tostring(text):gmatch("%S+") do words[#words + 1] = w end
-    if #words == 0 then return {} end
-    local lines, cur = {}, nil
-    local i = 1
-    while i <= #words do
-        local try = cur and (cur .. " " .. words[i]) or words[i]
-        if cur == nil or measure(try) <= max_w then
-            cur = try
-            i = i + 1
-        else
-            lines[#lines + 1] = cur
-            cur = nil
-            if #lines == max_lines then break end
-        end
-    end
-    if cur and #lines < max_lines then lines[#lines + 1] = cur end
-    local function cut(last)
-        while #last > 1 and measure(last .. "...") > max_w do
-            local shorter = last:gsub("%s*%S+$", "")
-            if shorter == "" then shorter = last:sub(1, -2) end -- one long word: drop characters
-            last = shorter
-        end
-        return (last:gsub("%s+$", "")) .. "..."
-    end
-    if i <= #words then lines[#lines] = cut(lines[#lines]) end -- text left over: cut the last line
-    for k, l in ipairs(lines) do if measure(l) > max_w then lines[k] = cut(l) end end -- a single huge word
-    return lines
 end
 
 function M.fmt_time(ms)
@@ -352,17 +339,6 @@ function M.settle_tuned(tuned, in_vehicle)
 end
 
 -- ---------------------------------------------------------------- subtitles and auto-connect
-
-M.SUB_MODES = { game = true, overlay = true, off = true }
-
--- Where lyric lines go: "native" (the game's subtitles), "overlay" (ImGui) or "off".
--- "game" falls back to the overlay once the native path has failed.
-function M.subtitle_route(pref, native_failed)
-    if pref == "off" then return "off" end
-    if pref == "overlay" then return "overlay" end
-    if native_failed then return "overlay" end
-    return "native"
-end
 
 -- The speaker shown with a subtitle line: the artist, else "AirLink".
 function M.speaker_name(track)

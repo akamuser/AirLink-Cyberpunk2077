@@ -9,8 +9,9 @@ use crate::airtrack::AirTracker;
 use crate::clock::SongClock;
 use crate::gate::{self, AlignKind, Gate, GateInput, HideWhy, StatusKind, Timing, TrustInput};
 use crate::state::*;
+use airlink_align::soundmap::SoundMap;
 use airlink_align::{AlignOptions, Aligner, State};
-use airlink_lyrics::{Candidate, CandidateId, LookupResult, LyricsConfig, LyricsService, Status, TrackQuery};
+use airlink_lyrics::{Candidate, CandidateId, LookupResult, Lyrics, LyricsConfig, LyricsService, Status, TrackQuery};
 use airlink_media::{AppCapture, CaptureTarget, MediaWatcher, NowPlaying, Selection};
 use airlink_raop::access::{Access, ApprovalAnswer, ApprovalRequest};
 use airlink_raop::dmap::TrackMeta;
@@ -19,7 +20,7 @@ use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -34,7 +35,7 @@ const PENDING_SECONDS: usize = 20;
 const LOOKUP_DEBOUNCE_AIRPLAY: Duration = Duration::from_millis(500);
 const LOOKUP_DEBOUNCE_PC: Duration = Duration::from_millis(250);
 const RESCORE_AT_MS: f64 = 45_000.0;
-const TRUSTED_CONFIRM_AFTER: Duration = Duration::from_secs(30);
+const TRUSTED_CONFIRM_AFTER: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 const NOTICE_SHOW: Duration = Duration::from_secs(8);
 /// A source that vanishes for less than this is treated as still there
 /// (Windows now-playing data has short gaps between tracks).
@@ -46,6 +47,13 @@ const AUDIO_QUEUE_MAX: usize = 1500;
 const LOW_CONF_AT_MS: f64 = 60_000.0;
 /// Largest cover image the engine passes on.
 const COVER_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// Newly heard steps (0.5 s each) of the sound map before it is stored again.
+const MAP_SAVE_STEPS: usize = 40;
+/// Bars of the sound map on show.
+const MAP_BARS: usize = 480;
+/// In a long verse, every so many lines one is marked as a good one to place.
+const MARK_EVERY: usize = 8;
 
 static AUDIO_QUEUED: AtomicUsize = AtomicUsize::new(0);
 
@@ -97,7 +105,7 @@ pub enum Msg {
     Audio(Chunk),
     Cmd(Cmd),
     Lookup { tgen: u64, result: Result<Box<LookupResult>, String> },
-    Search { tgen: u64, results: Vec<Candidate> },
+    Search { id: u64, result: Result<Vec<Candidate>, String> },
     Capture { session: String, result: Result<(AppCapture, String), String> },
     Approval { req: ApprovalRequest, reply: SyncSender<ApprovalAnswer> },
     Notice(String),
@@ -226,9 +234,8 @@ pub fn start(opts: EngineOptions) -> Result<EngineHandle, String> {
         last_curves: now,
         last_graph: now,
         last_analyze: now,
-        search_hits: Vec::new(),
+        search: None,
         search_cands: Vec::new(),
-        search_busy: false,
         search_gen: 0,
         approvals: Vec::new(),
         access_view: AccessView::default(),
@@ -330,12 +337,23 @@ struct TrackCtx {
     src: SourceKind,
     clean_source: bool,
     lookup_due: Option<Instant>,
+    /// What the lookup asked for.
+    query: Option<TrackQuery>,
     result: Option<Box<LookupResult>>,
     cands: Vec<Candidate>,
     chosen: Option<usize>,
     trusted: bool,
+    /// Names and length fit: shown without waiting for the aligner.
+    fits: bool,
+    /// Lyrics without times, while names and length fit.
+    untimed: Option<Untimed>,
+    /// The lookup did not know the length: choose among its results again when it arrives.
+    length_missing: bool,
     remembered: bool,
+    /// Picked by hand during this play.
     user_picked: bool,
+    /// The match memory holds a pick by hand for this song (from now or from an earlier play).
+    picked: bool,
     hidden: bool,
     base_offset_ms: i64,
     base_tempo: f64,
@@ -382,9 +400,8 @@ struct Engine {
     last_curves: Instant,
     last_graph: Instant,
     last_analyze: Instant,
-    search_hits: Vec<SearchHit>,
+    search: Option<Arc<SearchView>>,
     search_cands: Vec<Candidate>,
-    search_busy: bool,
     search_gen: u64,
     approvals: Vec<(PendingApproval, SyncSender<ApprovalAnswer>)>,
     access_view: AccessView,
@@ -409,7 +426,7 @@ fn align_kind(s: State) -> AlignKind {
 
 fn cand_label(c: &Candidate) -> String {
     let d = c.duration_ms.map(|d| format!("{}:{:02}", d / 60000, d / 1000 % 60)).unwrap_or_else(|| "?".into());
-    format!("{} - {} ({d}, {})", c.artist, c.title, c.id.as_str())
+    format!("{} - {} ({d}, {})", short(&c.artist), short(&c.title), c.id.as_str())
 }
 
 fn trust_of(clean_source: bool, q: &TrackQuery, c: &Candidate) -> bool {
@@ -422,6 +439,108 @@ fn trust_of(clean_source: bool, q: &TrackQuery, c: &Candidate) -> bool {
         cand_title: &c.title,
         cand_duration_ms: c.duration_ms,
     })
+}
+
+/// The first candidate whose names and length both fit.
+fn best_fit(cands: &[Candidate], song_ms: Option<u64>) -> Option<usize> {
+    cands.iter().position(|c| c.names_fit && gate::length_fits(song_ms, c.duration_ms))
+}
+
+impl TrackCtx {
+    /// Judges the chosen candidate by names and length, with what the source says now.
+    fn judge(&mut self, q: &TrackQuery) {
+        let Some(c) = self.chosen.and_then(|i| self.cands.get(i)) else { return };
+        self.trusted = trust_of(self.clean_source, q, c);
+        // A pick by hand needs no names, but estimated times need the length.
+        self.fits = (c.names_fit || self.picked) && gate::length_fits(q.duration_ms, c.duration_ms);
+        let song_ms = q.duration_ms.filter(|_| self.fits && !c.is_timed());
+        if self.untimed.as_ref().map(|u| u.song_ms) != song_ms {
+            self.untimed = song_ms.and_then(|ms| Untimed::new(&c.lyrics, ms));
+        }
+    }
+
+    /// Stores the sound map, for the next time this song plays.
+    fn keep_map(&mut self, svc: &LyricsService) {
+        let (Some(u), Some(r)) = (self.untimed.as_mut(), self.result.as_ref()) else { return };
+        if u.loaded && u.map.new_steps() > 0 {
+            if let Err(e) = svc.keep_sound_map(&r.source_key, &u.map.bytes()) {
+                log!("lyrics: could not store the sound map: {e}");
+            }
+        }
+    }
+}
+
+/// Lyrics without times: spread over the song, between the lines the player placed on the sound map.
+struct Untimed {
+    song_ms: u64,
+    /// With the times to show.
+    lyrics: Lyrics,
+    /// Number and start (ms) of the placed lines, both rising.
+    placed: Vec<(usize, i64)>,
+    map: SoundMap,
+    /// What earlier plays left was looked for.
+    loaded: bool,
+    view: PlaceView,
+    /// `map.new_steps()` when `view.bars` was made.
+    bars_at: usize,
+}
+
+/// Unique, also after a restart: `lines.json` of an earlier run must not look like the current one.
+fn next_rev() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::fileipc::unix_ms();
+    LAST.try_update(Ordering::Relaxed, Ordering::Relaxed, |l| Some(now.max(l + 1))).map_or(now, |l| now.max(l + 1))
+}
+
+impl Untimed {
+    fn new(l: &Lyrics, song_ms: u64) -> Option<Untimed> {
+        let map = SoundMap::new(song_ms);
+        let view = PlaceView { id: next_rev(), song_ms, lines: Default::default(), bars: Arc::new(map.bars(MAP_BARS)) };
+        let mut u = Untimed { song_ms, lyrics: l.estimated(song_ms, &[])?, placed: Vec::new(), map, loaded: false, view, bars_at: 0 };
+        u.set_placed(Vec::new());
+        Some(u)
+    }
+
+    fn set_placed(&mut self, placed: Vec<(usize, i64)>) {
+        self.placed = placed;
+        if let Some(l) = self.lyrics.estimated(self.song_ms, &self.placed) {
+            self.lyrics = l;
+        }
+        let mut since_mark = 0;
+        let lines = self
+            .lyrics
+            .sung_lines()
+            .iter()
+            .zip(self.lyrics.lines.iter().filter(|l| !l.text.is_empty()))
+            .enumerate()
+            .map(|(i, (s, l))| {
+                let mark = i == 0 || s.verse || since_mark + 1 == MARK_EVERY;
+                since_mark = if mark { 0 } else { since_mark + 1 };
+                airlink_proto::FileLine { ms: l.t_ms, text: short(s.text), mark, placed: self.placed.iter().any(|p| p.0 == i) }
+            })
+            .collect();
+        let rev = next_rev();
+        self.view.lines = Arc::new(airlink_proto::FileLines { rev, lines, end: rev });
+    }
+
+    /// Line `line` starts at `ms`; other placed lines that contradict this are dropped. `None`: not placed.
+    fn place(&mut self, line: usize, ms: Option<i64>) {
+        if line >= self.view.lines.lines.len() {
+            return;
+        }
+        let mut placed = std::mem::take(&mut self.placed);
+        placed.retain(|&(i, t)| i != line && ms.is_none_or(|ms| if i < line { t < ms } else { t > ms }));
+        if let Some(ms) = ms {
+            placed.push((line, ms.clamp(0, self.song_ms as i64)));
+            placed.sort_unstable();
+        }
+        self.set_placed(placed);
+    }
+}
+
+/// Names from LRCLIB for a list: one line, not endless.
+fn short(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect()
 }
 
 fn lines_of(c: &Candidate) -> Vec<(i64, String)> {
@@ -477,24 +596,7 @@ impl Engine {
             }
             Msg::Cmd(c) => self.handle_cmd(c, now),
             Msg::Lookup { tgen, result } => self.on_lookup(tgen, result),
-            Msg::Search { tgen, results } => {
-                if tgen == self.search_gen {
-                    self.search_busy = false;
-                    self.search_hits = results
-                        .iter()
-                        .map(|c| SearchHit {
-                            label: format!("{} - {}", c.artist, c.title),
-                            duration_ms: c.duration_ms,
-                            synced: c.lyrics.synced && !c.lyrics.lines.is_empty(),
-                        })
-                        .collect();
-                    self.search_cands = results;
-                    if self.search_cands.is_empty() {
-                        let why = self.svc.last_error().unwrap_or_else(|| "nothing found".into());
-                        self.notice = Some((format!("Search: {why}"), now));
-                    }
-                }
-            }
+            Msg::Search { id, result } => self.on_search(id, result, now),
             Msg::Capture { session, result } => match result {
                 Ok((handle, what)) => {
                     let wanted = self.source == Some(SourceKind::Pc) && self.pc.np.as_ref().is_some_and(|n| n.session_id == session);
@@ -602,6 +704,8 @@ impl Engine {
         t.fed_ms += frames * 1000.0 / c.rate.max(1) as f64;
         if let Some(a) = t.aligner.as_mut() {
             a.push_audio_i16(&c.data, c.rate, c.channels, pos);
+        } else if let Some(u) = t.untimed.as_mut() {
+            u.map.push_audio_i16(&c.data, c.rate, c.channels, pos);
         } else if t.buffering {
             t.pending_samples += c.data.len();
             t.pending.push_back(PendChunk { pos, rate: c.rate, channels: c.channels, data: c.data });
@@ -682,18 +786,11 @@ impl Engine {
                 }
             }
             Cmd::SearchAgain => self.search_again(),
-            Cmd::Search { artist, title } => {
-                self.search_gen += 1;
-                self.search_busy = true;
-                self.search_hits.clear();
-                self.search_cands.clear();
-                let (svc, tx, tgen) = (self.svc.clone(), self.tx.clone(), self.search_gen);
-                std::thread::spawn(move || {
-                    let results = catch_unwind(AssertUnwindSafe(|| svc.search_manual(&artist, &title))).unwrap_or_default();
-                    let _ = tx.send(Msg::Search { tgen, results });
-                });
-            }
-            Cmd::PickResult(i) => self.pick_result(i, now),
+            Cmd::Search(text) => self.start_search(text),
+            Cmd::PickResult { search, id } => self.pick_result(search, &id),
+            Cmd::AutoLyrics => self.auto_lyrics(now),
+            Cmd::PlaceLine { place, line, ms } => self.place_lines(place, |u| u.place(line, ms)),
+            Cmd::PlaceClear { place } => self.place_lines(place, |u| u.set_placed(Vec::new())),
         }
     }
 
@@ -704,16 +801,34 @@ impl Engine {
         }
     }
 
+    /// Memory key of the playing song, also while its lookup is not back yet.
+    fn track_key(&self) -> Option<String> {
+        let t = self.track.as_ref()?;
+        if let Some(r) = &t.result {
+            return Some(r.source_key.clone());
+        }
+        let q = match &t.query {
+            Some(q) => q.clone(),
+            // The source may already report the next song.
+            None if self.desired_ident().as_ref() == Some(&t.ident) => self.current_query()?,
+            None => return None,
+        };
+        Some(self.svc.source_key_for(&q))
+    }
+
     fn wrong_lyrics(&mut self) {
         let svc = self.svc.clone();
+        let key = self.track_key();
+        let song_ms = self.current_query().and_then(|q| q.duration_ms);
         let Some(t) = self.track.as_mut() else { return };
-        let (Some(ci), Some(key)) = (t.chosen, t.result.as_ref().map(|r| r.source_key.clone())) else { return };
+        let (Some(ci), Some(key)) = (t.chosen, key) else { return };
         if ci < t.cands.len() {
             let c = t.cands.remove(ci);
             svc.mark_wrong(&key, &c.id);
         }
         t.chosen = None;
         t.user_picked = false;
+        t.picked = false;
         t.remembered = false;
         t.confirmed_written = false;
         t.last_confirm = None;
@@ -723,7 +838,22 @@ impl Engine {
         if t.cands.is_empty() {
             t.aligner = None;
         } else {
-            self.install_candidate(0);
+            let next = best_fit(&t.cands, song_ms).unwrap_or(0);
+            self.install_candidate(next);
+        }
+    }
+
+    /// Changes the placed lines, if `place` still names the lyrics on show, and remembers them.
+    fn place_lines(&mut self, place: u64, change: impl FnOnce(&mut Untimed)) {
+        let Some(t) = self.track.as_mut() else { return };
+        let (Some(u), Some(r), Some(c)) = (t.untimed.as_mut(), t.result.as_ref(), t.chosen.and_then(|i| t.cands.get(i))) else { return };
+        if u.view.id != place {
+            return;
+        }
+        change(u);
+        log!("lyrics #{}: {} line(s) placed by hand", t.tgen, u.placed.len());
+        if let Err(e) = self.svc.keep_placed(&r.source_key, &c.id, &u.placed) {
+            log!("lyrics: could not store the placed lines: {e}");
         }
     }
 
@@ -747,13 +877,81 @@ impl Engine {
         });
     }
 
-    fn pick_result(&mut self, i: usize, now: Instant) {
-        let Some(c) = self.search_cands.get(i).cloned() else { return };
-        let Some(t) = self.track.as_mut() else { return };
-        t.hidden = false;
-        if let Some(key) = t.result.as_ref().map(|r| r.source_key.clone()) {
-            self.svc.unhide(&key);
+    fn start_search(&mut self, text: String) {
+        let busy = self.search.as_ref().is_some_and(|s| s.state == SearchState::Busy);
+        // Lyrics off: no network traffic.
+        if !self.lyrics_enabled || busy || text.trim().is_empty() {
+            return;
         }
+        self.search_gen += 1;
+        self.search_cands.clear();
+        let id = self.search_gen;
+        self.search = Some(Arc::new(SearchView { id, state: SearchState::Busy, hits: Vec::new() }));
+        let duration_ms = self.current_query().and_then(|q| q.duration_ms);
+        let (svc, tx) = (self.svc.clone(), self.tx.clone());
+        std::thread::spawn(move || {
+            let result = catch_unwind(AssertUnwindSafe(|| svc.search_text(&text, duration_ms))).unwrap_or_else(|_| Err("search crashed".into()));
+            let _ = tx.send(Msg::Search { id, result });
+        });
+    }
+
+    fn on_search(&mut self, id: u64, result: Result<Vec<Candidate>, String>, now: Instant) {
+        if self.search.as_ref().is_none_or(|s| s.id != id) {
+            return; // for a song that is over
+        }
+        let (state, cands) = match result {
+            Ok(v) => (SearchState::Done, v),
+            Err(e) => {
+                log!("lyrics search #{id}: {e}");
+                self.notice = Some((format!("Search: {e}"), now));
+                (SearchState::Failed, Vec::new())
+            }
+        };
+        if state == SearchState::Done && cands.is_empty() {
+            self.notice = Some(("Search: nothing found".into(), now));
+        }
+        let hits = cands
+            .iter()
+            .map(|c| SearchHit {
+                id: c.id.as_str().to_string(),
+                title: short(&c.title),
+                artist: short(&c.artist),
+                album: short(c.album.as_deref().unwrap_or("")),
+                duration_ms: c.duration_ms,
+                synced: c.is_timed(),
+                text: c.lyrics.plain.is_some() && !c.lyrics.instrumental,
+            })
+            .collect();
+        self.search_cands = cands;
+        self.search = Some(Arc::new(SearchView { id, state, hits }));
+    }
+
+    fn pick_result(&mut self, search: u64, id: &str) {
+        // Only from the list on screen: an older list belongs to another search or another song.
+        if self.search.as_ref().is_none_or(|s| s.id != search) {
+            return;
+        }
+        let Some(c) = self.search_cands.iter().find(|c| c.id.as_str() == id).cloned() else { return };
+        let Some(key) = self.track_key() else { return };
+        let Some(t) = self.track.as_mut() else { return };
+        let in_use = t.chosen.and_then(|i| t.cands.get(i)).is_some_and(|x| x.id == c.id);
+        if in_use && t.picked {
+            return; // a double click
+        }
+        self.svc.pick(&key, &c.id);
+        log!("lyrics #{}: {} picked by hand", t.tgen, cand_label(&c));
+        t.picked = true;
+        t.user_picked = true;
+        t.confirmed_written = true;
+        t.hidden = false;
+        t.error = None;
+        if in_use {
+            return; // already on screen: keep its timing
+        }
+        t.remembered = false;
+        t.last_confirm = None;
+        t.base_offset_ms = 0;
+        t.base_tempo = 1.0;
         let idx = match t.cands.iter().position(|x| x.id == c.id) {
             Some(p) => p,
             None => {
@@ -761,12 +959,17 @@ impl Engine {
                 0
             }
         };
-        t.user_picked = true;
-        t.remembered = false;
-        t.confirmed_written = false;
-        t.last_confirm = None;
         self.install_candidate(idx);
-        self.maybe_confirm(now);
+    }
+
+    /// Back from a pick to what AirLink finds by itself.
+    fn auto_lyrics(&mut self, now: Instant) {
+        let Some(key) = self.track_key() else { return };
+        let Some(t) = self.track.take_if(|t| t.picked) else { return };
+        self.svc.unpick(&key);
+        log!("lyrics #{}: pick dropped, back to automatic (track #{})", t.tgen, self.next_gen);
+        // As if the song had just started, but the search results stay: another one may be right.
+        self.begin_track(t.ident, t.src, t.clean_source, now);
     }
 
     // ----------------------------------------------------------------- tick
@@ -778,6 +981,7 @@ impl Engine {
         self.manage_capture(now);
         self.start_lookup_if_due(now);
         self.sync_aligner_pause();
+        self.update_untimed();
         self.approvals.retain(|(p, _)| p.deadline > now);
         if now.duration_since(self.last_analyze) >= ANALYZE_EVERY {
             self.last_analyze = now;
@@ -974,10 +1178,8 @@ impl Engine {
         self.graph.clear();
         self.graph_arc = Arc::default();
         self.curves = None;
-        self.search_hits.clear();
+        self.search = None;
         self.search_cands.clear();
-        self.search_busy = false;
-        self.search_gen += 1;
     }
 
     fn desired_ident(&self) -> Option<Ident> {
@@ -1012,22 +1214,35 @@ impl Engine {
             SourceKind::AirPlay => true,
             SourceKind::Pc => self.pc.np.as_ref().is_some_and(|n| gate::is_clean_pc_app(&n.session_id)),
         };
+        let debounce = if src == SourceKind::AirPlay { LOOKUP_DEBOUNCE_AIRPLAY } else { LOOKUP_DEBOUNCE_PC };
+        log!("track #{}: new track on {}", self.next_gen, src.name());
+        self.begin_track(ident, src, clean_source, now + debounce);
+    }
+
+    /// A new track state (and number, so that answers for the one before are ignored), looked up at `lookup_at`.
+    fn begin_track(&mut self, ident: Ident, src: SourceKind, clean_source: bool, lookup_at: Instant) {
         let tgen = self.next_gen;
         self.next_gen += 1;
-        log!("track #{tgen}: new track on {}", src.name());
-        let debounce = if src == SourceKind::AirPlay { LOOKUP_DEBOUNCE_AIRPLAY } else { LOOKUP_DEBOUNCE_PC };
+        if let Some(t) = self.track.as_mut() {
+            t.keep_map(&self.svc);
+        }
         self.track = Some(TrackCtx {
             tgen,
             ident,
             src,
             clean_source,
-            lookup_due: Some(now + debounce),
+            lookup_due: Some(lookup_at),
+            query: None,
             result: None,
             cands: Vec::new(),
             chosen: None,
             trusted: false,
+            fits: false,
+            untimed: None,
+            length_missing: false,
             remembered: false,
             user_picked: false,
+            picked: false,
             hidden: false,
             base_offset_ms: 0,
             base_tempo: 1.0,
@@ -1041,7 +1256,7 @@ impl Engine {
             low_conf_logged: false,
             last_confirm: None,
             confirmed_written: false,
-            started: now,
+            started: Instant::now(),
             error: None,
         });
     }
@@ -1084,6 +1299,7 @@ impl Engine {
         let (svc, tx) = (self.svc.clone(), self.tx.clone());
         let Some(t) = self.track.as_mut() else { return };
         t.lookup_due = None;
+        t.query = Some(q.clone());
         let tgen = t.tgen;
         log!("lookup #{tgen}: {:?} / {:?} ({:?} ms) from {}", q.artist, q.title, q.duration_ms, q.app);
         let spawned = std::thread::Builder::new().name("airlink-lookup".into()).spawn(move || {
@@ -1097,9 +1313,19 @@ impl Engine {
     }
 
     fn on_lookup(&mut self, tgen: u64, result: Result<Box<LookupResult>, String>) {
+        let song_ms = self.current_query().and_then(|q| q.duration_ms);
         let Some(t) = self.track.as_mut() else { return };
         if t.tgen != tgen {
             return; // an old track
+        }
+        if t.user_picked && t.chosen.is_some() {
+            // Picked by hand while this lookup ran: the pick stays, the rest is there for "Wrong lyrics".
+            if let Ok(r) = result {
+                let more: Vec<Candidate> = r.candidates.iter().filter(|c| t.cands.iter().all(|x| x.id != c.id)).cloned().collect();
+                t.cands.extend(more);
+                t.result = Some(r);
+            }
+            return;
         }
         let r = match result {
             Ok(r) => r,
@@ -1124,12 +1350,16 @@ impl Engine {
         t.chosen = None;
         t.remembered = false;
         t.user_picked = false;
+        t.picked = r.picked;
         t.trusted = false;
         t.base_offset_ms = 0;
         t.base_tempo = 1.0;
-        let mut pick = 0;
+        t.length_missing = song_ms.is_none();
+        let mut pick = best_fit(&t.cands, song_ms).unwrap_or(0);
         if let Some(rid) = &r.remembered_id {
-            if let Some(i) = t.cands.iter().position(|c| &c.id == rid) {
+            // Remembered text without times gives way to a timed version that appeared since.
+            let timed = !r.picked && t.cands.iter().any(Candidate::is_timed);
+            if let Some(i) = t.cands.iter().position(|c| &c.id == rid && (c.is_timed() || !timed)) {
                 pick = i;
                 t.remembered = true;
                 t.base_offset_ms = r.remembered_offset_ms.unwrap_or(0);
@@ -1147,18 +1377,37 @@ impl Engine {
         }
     }
 
-    /// Make candidate `idx` the current one: trust check, aligner lines.
+    /// Make candidate `idx` the current one: names and length check, aligner lines.
     fn install_candidate(&mut self, idx: usize) {
         let Some(q) = self.current_query() else { return };
         let src_dur = q.duration_ms;
         let Some(t) = self.track.as_mut() else { return };
-        let Some(c) = t.cands.get(idx) else { return };
+        if idx >= t.cands.len() {
+            return;
+        }
         t.chosen = Some(idx);
-        t.trusted = trust_of(t.clean_source, &q, c);
+        t.keep_map(&self.svc);
+        t.untimed = None;
+        t.judge(&q);
+        if let Some(u) = t.untimed.as_mut() {
+            for p in t.pending.drain(..) {
+                u.map.push_audio_i16(&p.data, p.rate, p.channels, p.pos);
+            }
+        }
+        let c = &t.cands[idx];
         let lines = lines_of(c);
-        log!("lyrics #{}: using {} (trusted match: {}, remembered: {}, picked: {})", t.tgen, cand_label(c), t.trusted, t.remembered, t.user_picked);
+        log!(
+            "lyrics #{}: using {} (trusted match: {}, names and length fit: {}, remembered: {}, picked: {}{})",
+            t.tgen,
+            cand_label(c),
+            t.trusted,
+            t.fits,
+            t.remembered,
+            t.user_picked,
+            if lines.is_empty() { ", no times" } else { "" }
+        );
         if lines.is_empty() {
-            t.aligner = None; // text only: nothing to time
+            t.aligner = None; // text only: estimated times would tell the aligner nothing
             t.buffering = false;
             t.pending.clear();
             t.pending_samples = 0;
@@ -1202,13 +1451,45 @@ impl Engine {
         }
     }
 
+    /// Lyrics without times: brings back what earlier plays left, and keeps the sound map up to date.
+    fn update_untimed(&mut self) {
+        let Some(t) = self.track.as_mut() else { return };
+        let (Some(u), Some(r), Some(c)) = (t.untimed.as_mut(), t.result.as_ref(), t.chosen.and_then(|i| t.cands.get(i))) else { return };
+        if !u.loaded {
+            u.loaded = true;
+            if let Some(b) = self.svc.sound_map(&r.source_key) {
+                u.map.restore(&b);
+                u.view.bars = Arc::new(u.map.bars(MAP_BARS));
+            }
+            let placed = self.svc.placed(&r.source_key, &c.id);
+            if !placed.is_empty() {
+                log!("lyrics #{}: {} line(s) placed by hand in an earlier play", t.tgen, placed.len());
+                u.set_placed(placed);
+            }
+        }
+        if u.map.new_steps() != u.bars_at {
+            u.bars_at = u.map.new_steps();
+            u.view.bars = Arc::new(u.map.bars(MAP_BARS));
+        }
+        if u.map.new_steps() >= MAP_SAVE_STEPS {
+            t.keep_map(&self.svc);
+        }
+    }
+
     /// The source's duration may arrive after the lookup (AirPlay `progress:`):
-    /// judge the trusted-match rule again with what is known now.
+    /// judge names and length again with what is known now.
     fn refresh_trust(&mut self) {
         let Some(q) = self.current_query() else { return };
         let Some(t) = self.track.as_mut() else { return };
-        let Some(c) = t.chosen.and_then(|i| t.cands.get(i)) else { return };
-        t.trusted = trust_of(t.clean_source, &q, c);
+        t.judge(&q);
+        if !t.length_missing || q.duration_ms.is_none() {
+            return;
+        }
+        t.length_missing = false;
+        let settled = t.fits || t.remembered || t.picked || t.aligner.as_ref().is_some_and(|a| a.estimate().state == State::Synced);
+        if let Some(i) = best_fit(&t.cands, q.duration_ms).filter(|_| !settled) {
+            self.install_candidate(i);
+        }
     }
 
     fn log_low_confidence(&mut self) {
@@ -1219,7 +1500,7 @@ impl Engine {
         let Some(a) = t.aligner.as_ref() else { return };
         t.low_conf_logged = true;
         if a.estimate().state != State::Synced {
-            log!("aligner: low confidence (track #{}); {}", t.tgen, if t.trusted || t.remembered || t.user_picked { "timing from the song position" } else { "lyrics stay hidden" });
+            log!("aligner: low confidence (track #{}); {}", t.tgen, if t.trusted || t.fits || t.remembered || t.user_picked { "timing from the song position" } else { "lyrics stay hidden" });
         }
     }
 
@@ -1249,7 +1530,8 @@ impl Engine {
         }
     }
 
-    /// Remember the match: only when the aligner is confident or the user picked it.
+    /// Remember the match, only when the aligner is confident (a pick by hand is saved at once, here only
+    /// its timing is).
     fn maybe_confirm(&mut self, now: Instant) {
         let svc = self.svc.clone();
         let Some(t) = self.track.as_mut() else { return };
@@ -1272,18 +1554,13 @@ impl Engine {
             }
             // A trusted match (clean metadata, same names and length) that kept
             // playing for 30 s without "Wrong lyrics" counts as identified, so
-            // its search snippets are cleaned up and its lyrics saved.
-            _ if t.trusted && !t.remembered && !t.confirmed_written && now.duration_since(t.started) >= TRUSTED_CONFIRM_AFTER => {
+            // its search snippets are cleaned up and its lyrics saved. Not without
+            // times: a timed version may appear, and the times shown are a guess.
+            _ if t.trusted && c.is_timed() && !t.remembered && !t.confirmed_written && now.duration_since(t.started) >= TRUSTED_CONFIRM_AFTER => {
                 svc.confirm(&key, &id, 0, 1.0);
                 t.confirmed_written = true;
                 t.last_confirm = Some((now, 0));
                 log!("confirmed {} (trusted match, played 30 s)", id.as_str());
-            }
-            _ if t.user_picked && !t.confirmed_written => {
-                svc.confirm(&key, &id, 0, 1.0);
-                t.confirmed_written = true;
-                t.last_confirm = Some((now, 0));
-                log!("confirmed {} (picked by the user)", id.as_str());
             }
             _ => {}
         }
@@ -1326,6 +1603,7 @@ impl Engine {
             return Some(v);
         }
         v.hidden = t.hidden;
+        v.picked = t.picked;
         v.candidates = t.cands.len();
         v.warnings = t.result.as_ref().map(|r| r.warnings.clone()).unwrap_or_default();
         if let Some(e) = &t.error {
@@ -1333,17 +1611,17 @@ impl Engine {
             v.status = format!("Lookup failed: {e}");
             return Some(v);
         }
-        let Some(r) = t.result.as_ref() else {
-            v.kind = StatusKind::Searching;
-            v.status = "Searching…".into();
-            return Some(v);
-        };
         if t.hidden {
             v.kind = StatusKind::Hidden;
             v.status = "Lyrics hidden for this song".into();
             return Some(v);
         }
         let Some(c) = t.chosen.and_then(|i| t.cands.get(i)) else {
+            let Some(r) = t.result.as_ref() else {
+                v.kind = StatusKind::Searching;
+                v.status = "Searching…".into();
+                return Some(v);
+            };
             if r.status == Status::Instrumental {
                 v.kind = StatusKind::Instrumental;
                 v.status = "Instrumental".into();
@@ -1361,17 +1639,22 @@ impl Engine {
             return Some(v);
         };
         v.detail = cand_label(c);
+        v.id = Some(c.id.as_str().to_string());
         if c.lyrics.instrumental {
             v.kind = StatusKind::Instrumental;
             v.status = "Instrumental".into();
             return Some(v);
         }
-        if lines_of(c).is_empty() {
-            v.kind = StatusKind::TextOnly;
-            v.status = "Lyrics text only (no timing)".into();
+        if !c.is_timed() {
             v.plain_text = c.lyrics.plain.clone().map(Arc::new);
-            return Some(v);
+            if t.untimed.is_none() {
+                v.kind = StatusKind::TextOnly;
+                v.status = "Lyrics text only (no timing)".into();
+                return Some(v);
+            }
         }
+        let lyrics = t.untimed.as_ref().map_or(&c.lyrics, |u| &u.lyrics);
+        v.place = t.untimed.as_ref().map(|u| u.view.clone());
         v.can_resync = t.aligner.is_some();
         let est = t.aligner.as_ref().map(|a| a.estimate());
         let align = est.as_ref().map(|e| align_kind(e.state)).unwrap_or(AlignKind::None);
@@ -1382,7 +1665,7 @@ impl Engine {
             v.tempo = e.tempo;
         }
         let pos = self.song_pos(now);
-        let g = gate::decide(&GateInput { align, trusted: t.trusted, confirmed: t.remembered || t.user_picked, pos_known: pos.is_some() });
+        let g = gate::decide(&GateInput { align, trusted: t.trusted, confirmed: t.remembered || t.user_picked, fits: t.fits, estimated: t.untimed.is_some(), pos_known: pos.is_some() });
         match g {
             Gate::Show(timing) => {
                 v.shown = true;
@@ -1393,8 +1676,8 @@ impl Engine {
                     _ => ((heard - t.base_offset_ms) as f64 / t.base_tempo.max(0.1)).round() as i64,
                 };
                 v.lrc_ms = Some(lrc);
-                let (cur, next) = gate::lines_at(&c.lyrics, lrc);
-                let (cur_ms, next_ms) = gate::line_starts_at(&c.lyrics, lrc);
+                let (cur, next) = gate::lines_at(lyrics, lrc);
+                let (cur_ms, next_ms) = gate::line_starts_at(lyrics, lrc);
                 // lrc = (song - offset) / tempo, so an lrc gap is `gap * tempo` song ms
                 let tempo = match (timing, est.as_ref()) {
                     (Timing::Aligned, Some(e)) => e.tempo as f64,
@@ -1406,7 +1689,11 @@ impl Engine {
                 v.next_ms = next_ms;
                 v.cur = cur;
                 v.next = next;
-                v.kind = if timing == Timing::Aligned { StatusKind::Synced } else { StatusKind::SongPosition };
+                v.kind = match timing {
+                    Timing::Aligned => StatusKind::Synced,
+                    Timing::SongPosition => StatusKind::SongPosition,
+                    Timing::Estimated => StatusKind::Estimated,
+                };
                 v.status = match timing {
                     Timing::Aligned => format!(
                         "Synced to audio ({}, {})",
@@ -1415,6 +1702,11 @@ impl Engine {
                     ),
                     Timing::SongPosition if align == AlignKind::Unsure => "Timing from song position (aligner unsure)".into(),
                     Timing::SongPosition => "Timing from song position".into(),
+                    Timing::Estimated => match t.untimed.as_ref().map_or(0, |u| u.placed.len()) {
+                        0 => "Estimated timing (these lyrics have no times)".into(),
+                        1 => "Estimated timing, 1 line placed by you".into(),
+                        n => format!("Estimated timing, {n} lines placed by you"),
+                    },
                 };
             }
             Gate::Hide(why) => {
@@ -1504,8 +1796,7 @@ impl Engine {
         s.lyric = self
             .compute_lyrics(now)
             .unwrap_or_else(|| LyricView::idle(if self.source.is_none() { "Nothing playing" } else { "Waiting for a track" }));
-        s.search_busy = self.search_busy;
-        s.search_hits = self.search_hits.clone();
+        s.search = self.search.clone();
         s.manual_ms = self.manual_ms;
         s.playout_ms = self.playout_ms;
         s.graph = self.graph_arc.clone();
@@ -1607,10 +1898,14 @@ mod tests {
 
     fn engine(tag: &str, duration_s: f64) -> (EngineHandle, PathBuf) {
         let dir = temp_dir(tag);
-        let cfg = LyricsConfig { dir: Some(dir.clone()), ..LyricsConfig::default() };
-        let svc = Arc::new(LyricsService::with_backends(cfg, Some(Box::new(Mock { duration_s }))));
-        let h = start(EngineOptions {
-            lyrics_dir: Some(dir.clone()),
+        (engine_in(&dir, Some(Box::new(Mock { duration_s }))), dir)
+    }
+
+    fn engine_in(dir: &std::path::Path, api: Option<Box<dyn LrclibApi>>) -> EngineHandle {
+        let cfg = LyricsConfig { dir: Some(dir.into()), ..LyricsConfig::default() };
+        let svc = Arc::new(LyricsService::with_backends(cfg, api));
+        start(EngineOptions {
+            lyrics_dir: Some(dir.into()),
             playout_ms: 0,
             pc: false,
             follow: Follow::Auto,
@@ -1618,8 +1913,7 @@ mod tests {
             access: None,
             service: Some(svc),
         })
-        .unwrap();
-        (h, dir)
+        .unwrap()
     }
 
     fn play_airplay(h: &EngineHandle, title: &str, artist: &str, dur_ms: u32, at_s: u32) {
@@ -1682,6 +1976,199 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// LRCLIB whose search always answers with these records.
+    struct Found(Vec<Record>);
+
+    impl LrclibApi for Found {
+        fn get(&self, _q: &GetQuery) -> Result<Option<Record>, NetError> {
+            Ok(None)
+        }
+        fn get_by_id(&self, _id: i64) -> Result<Option<Record>, NetError> {
+            Ok(None)
+        }
+        fn search_q(&self, _q: &str) -> Result<Vec<Record>, NetError> {
+            Ok(self.0.clone())
+        }
+        fn search_fields(&self, _t: &str, _a: Option<&str>) -> Result<Vec<Record>, NetError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn found(id: i64, artist: &str, duration_s: f64, timed: bool) -> Record {
+        Record {
+            id,
+            track_name: Some("She Said".into()),
+            artist_name: Some(artist.into()),
+            duration: Some(duration_s),
+            plain_lyrics: Some("[Chorus]\nfirst words\nsecond words\n\nlast words".into()),
+            synced_lyrics: timed.then(|| "[00:01.00] timed words\n[05:00.00] end".into()),
+            ..Default::default()
+        }
+    }
+
+    /// Plays "Jotay - She Said" at 0:30, past the time after which a trusted match is remembered.
+    /// Returns what is shown then, and whether the memory calls the lyrics identified.
+    fn play_found(tag: &str, dur_ms: u32, records: Vec<Record>) -> (Arc<Snapshot>, bool) {
+        let dir = temp_dir(tag);
+        let h = engine_in(&dir, Some(Box::new(Found(records))));
+        play_airplay(&h, "She Said", "Jotay", dur_ms, 30);
+        wait_for(&h, 5, |s| s.lyric.id.is_some());
+        std::thread::sleep(TRUSTED_CONFIRM_AFTER + ANALYZE_EVERY * 2);
+        let s = h.snapshot();
+        h.shutdown();
+        let svc = LyricsService::with_backends(LyricsConfig { dir: Some(dir.clone()), ..LyricsConfig::default() }, None);
+        let q = TrackQuery { app: "AirPlay".into(), title: "She Said".into(), artist: Some("Jotay".into()), album: None, duration_ms: Some(dur_ms as u64) };
+        let known = svc.lookup(&q).remembered_id.is_some();
+        let _ = std::fs::remove_dir_all(dir);
+        (s, known)
+    }
+
+    #[test]
+    fn timed_lyrics_of_a_fitting_length_show_at_once_but_are_not_remembered() {
+        let (s, known) = play_found("fit", 168_000, vec![found(1, "Jotay", 170.999, true)]);
+        assert_eq!((s.lyric.kind, s.lyric.cur.as_deref()), (StatusKind::SongPosition, Some("timed words")), "2999 ms off");
+        assert!(!known);
+        let (s, _) = play_found("nofit", 168_000, vec![found(1, "Jotay", 171.0, true)]);
+        assert_eq!((s.lyric.kind, s.lyric.shown), (StatusKind::Checking, false), "3000 ms off");
+        // Only the title and the length are the same: another song, for all we know.
+        let (s, _) = play_found("other", 168_000, vec![found(1, "Somebody Else", 168.0, true)]);
+        assert_eq!((s.lyric.kind, s.lyric.shown), (StatusKind::Checking, false));
+        // The rule for a trusted match is as it was.
+        let (s, known) = play_found("trust", 168_000, vec![found(1, "Jotay", 170.0, true)]);
+        assert!(s.lyric.shown && known);
+    }
+
+    #[test]
+    fn text_only_lyrics_run_with_estimated_times_and_are_not_remembered() {
+        let (s, known) = play_found("text", 168_479, vec![found(1, "Jotay", 168.0, false)]);
+        let l = &s.lyric;
+        assert_eq!((l.kind, l.timing, l.shown, l.can_resync), (StatusKind::Estimated, Some(Timing::Estimated), true, false));
+        assert_eq!(l.status, "Estimated timing (these lyrics have no times)");
+        assert_eq!((l.cur.as_deref(), l.next.as_deref()), (Some("first words"), Some("second words")));
+        assert!(l.next_in_ms.is_some_and(|n| n > 0) && l.cur_ms.is_some());
+        assert!(!known);
+        let (s, _) = play_found("textoff", 168_000, vec![found(1, "Jotay", 171.0, false)]);
+        assert_eq!((s.lyric.kind, s.lyric.shown), (StatusKind::TextOnly, false), "3000 ms off");
+        // Real times win, also with the worse length.
+        let (s, _) = play_found("both", 168_000, vec![found(1, "Jotay", 168.0, false), found(2, "Jotay", 170.5, true)]);
+        assert_eq!((s.lyric.kind, s.lyric.id.as_deref()), (StatusKind::SongPosition, Some("lrclib:2")));
+    }
+
+    #[test]
+    fn placed_lines_and_the_sound_map_are_shown_and_remembered() {
+        let dir = temp_dir("place");
+        let text = "first words\nsecond words\n\nthird words\nfourth words\n\nfifth words";
+        let song = Record { plain_lyrics: Some(text.into()), ..found(1, "Jotay", 60.0, false) };
+        let h = engine_in(&dir, Some(Box::new(Found(vec![song]))));
+        play_airplay(&h, "She Said", "Jotay", 60_000, 1);
+        let s = wait_for(&h, 5, |s| s.lyric.place.is_some());
+        let p = s.lyric.place.clone().unwrap();
+        assert_eq!(p.lines.lines.iter().map(|l| (l.text.as_str(), l.mark, l.placed)).collect::<Vec<_>>(), [
+            ("first words", true, false),
+            ("second words", false, false),
+            ("third words", true, false),
+            ("fourth words", false, false),
+            ("fifth words", true, false),
+        ]);
+        assert_eq!((p.song_ms, p.lines.end, p.bars.1), (60_000, p.lines.rev, 500));
+
+        let place = |id: u64, line: usize, ms: Option<i64>, want: &[(usize, i64)]| {
+            h.cmd(Cmd::PlaceLine { place: id, line, ms });
+            let placed = |s: &Snapshot| -> Vec<(usize, i64)> {
+                s.lyric.place.iter().flat_map(|p| p.lines.lines.iter().enumerate().filter(|l| l.1.placed).map(|(i, l)| (i, l.ms)).collect::<Vec<_>>()).collect()
+            };
+            assert_eq!(placed(&wait_for(&h, 5, |s| placed(s) == want)), want);
+        };
+        place(p.id, 2, Some(30_000), &[(2, 30_000)]);
+        place(p.id, 0, Some(20_000), &[(0, 20_000), (2, 30_000)]);
+        place(p.id, 4, Some(25_000), &[(0, 20_000), (4, 25_000)]); // line 2 cannot be after line 4
+        place(p.id, 4, None, &[(0, 20_000)]);
+        place(p.id, 2, Some(40_000), &[(0, 20_000), (2, 40_000)]);
+        h.cmd(Cmd::PlaceLine { place: p.id, line: 99, ms: Some(1) });
+        h.cmd(Cmd::PlaceLine { place: p.id + 1, line: 1, ms: Some(1) }); // other lyrics
+        h.cmd(Cmd::PlaceClear { place: p.id + 1 });
+        place(p.id, 3, None, &[(0, 20_000), (2, 40_000)]);
+        let s = h.snapshot();
+        assert_eq!((s.lyric.status.as_str(), s.lyric.next_ms), ("Estimated timing, 2 lines placed by you", Some(20_000)));
+
+        // 25 s of sound, sent in 2.5 s, each part with the position the phone would report.
+        for k in 0..100u32 {
+            h.sender().send(Msg::Ap(ApMsg::Progress { start: 0, cur: 44100 * (4 + k) / 4, end: 44100 * 60 })).unwrap();
+            let data = (0..44100 / 4 * 2).map(|i| ((i as f32 * 0.03).sin() * 8000.0) as i16).collect();
+            send_audio(&h.sender(), Chunk { src: SourceKind::AirPlay, rate: 44100, channels: 2, data });
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let bars = |s: &Snapshot| s.lyric.place.as_ref().map_or(0, |p| p.bars.0.chars().filter(|c| *c != '-').count());
+        assert!(bars(&wait_for(&h, 5, |s| bars(s) >= 40)) >= 40);
+        // The next song: the map is stored.
+        play_airplay(&h, "Something Else", "Jotay", 90_000, 1);
+        wait_for(&h, 5, |s| s.track.as_ref().is_some_and(|t| t.title == "Something Else"));
+        std::thread::sleep(Duration::from_millis(300));
+        h.shutdown();
+
+        let song = Record { plain_lyrics: Some(text.into()), ..found(1, "Jotay", 60.0, false) };
+        let h = engine_in(&dir, Some(Box::new(Found(vec![song]))));
+        play_airplay(&h, "She Said", "Jotay", 60_000, 1);
+        let s = wait_for(&h, 5, |s| s.lyric.next_ms == Some(20_000));
+        assert_eq!(s.lyric.next_ms, Some(20_000), "placed in the earlier run");
+        assert!(bars(&s) >= 40, "and the map is there");
+        let id = s.lyric.place.as_ref().unwrap().id;
+        h.cmd(Cmd::PlaceClear { place: id });
+        let s = wait_for(&h, 5, |s| s.lyric.next_ms != Some(20_000));
+        assert_eq!((s.lyric.status.as_str(), s.lyric.shown), ("Estimated timing (these lyrics have no times)", true));
+        h.shutdown();
+        assert!(std::fs::read_dir(dir.join("placed")).unwrap().next().is_none(), "nothing is left of it");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_late_length_is_judged_when_it_arrives() {
+        for (timed, want) in [(true, StatusKind::SongPosition), (false, StatusKind::Estimated)] {
+            let dir = temp_dir("late");
+            let h = engine_in(&dir, Some(Box::new(Found(vec![found(1, "Jotay", 180.0, timed), found(2, "Jotay", 170.5, timed)]))));
+            let tx = h.sender();
+            tx.send(Msg::Ap(ApMsg::SessionStart { conn_id: 1, label: "Test phone".into(), rate: 44100 })).unwrap();
+            let meta = TrackMeta { title: Some("She Said".into()), artist: Some("Jotay".into()), play_state: Some(1), ..Default::default() };
+            tx.send(Msg::Ap(ApMsg::Metadata(meta))).unwrap();
+            let s = wait_for(&h, 5, |s| s.lyric.id.is_some());
+            assert!(s.lyric.id.is_some() && !s.lyric.shown);
+            std::thread::sleep(Duration::from_millis(400));
+            assert!(!h.snapshot().lyric.shown, "length unknown");
+            tx.send(Msg::Ap(ApMsg::Progress { start: 0, cur: 44100 * 30, end: 44100 * 168 })).unwrap();
+            let s = wait_for(&h, 5, |s| s.lyric.shown);
+            assert_eq!((s.lyric.kind, s.lyric.id.as_deref()), (want, Some("lrclib:2")), "the one that fits");
+            h.shutdown();
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_picked_text_runs_and_survives_a_restart() {
+        let dir = temp_dir("picktext");
+        let api = SearchMock { open: Arc::new(AtomicBool::new(true)), ..Default::default() };
+        let h = engine_in(&dir, Some(Box::new(api.clone())));
+        play_airplay(&h, "Mariela!?", "Chek", 202_000, 30);
+        wait_for(&h, 5, |s| s.lyric.kind == StatusKind::NotFound);
+        let list = searched(&h, "other");
+        pick(&h, list.id, "lrclib:8"); // other names: the player knows better
+        let s = wait_for(&h, 5, |s| s.lyric.shown);
+        assert_eq!((s.lyric.kind, s.lyric.cur.as_deref(), s.lyric.picked), (StatusKind::Estimated, Some("words 8"), true));
+        h.shutdown();
+        let h = engine_in(&dir, None);
+        play_airplay(&h, "Mariela!?", "Chek", 202_000, 30);
+        let s = wait_for(&h, 5, |s| s.lyric.shown);
+        assert_eq!((s.lyric.kind, s.lyric.id.as_deref(), s.lyric.picked), (StatusKind::Estimated, Some("lrclib:8"), true));
+        h.shutdown();
+        let h = engine_in(&dir, Some(Box::new(api)));
+        play_airplay(&h, "Mariela!?", "Chek", 202_000, 30);
+        wait_for(&h, 5, |s| s.lyric.picked);
+        h.cmd(Cmd::AutoLyrics);
+        let s = wait_for(&h, 5, |s| s.lyric.kind == StatusKind::NotFound);
+        assert_eq!((s.lyric.kind, s.lyric.picked), (StatusKind::NotFound, false));
+        h.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn manual_offset_moves_the_line_and_is_clamped() {
         let (h, dir) = engine("manual", 254.0);
@@ -1694,6 +2181,179 @@ mod tests {
         let s = wait_for(&h, 3, |s| s.playout_ms == 0);
         assert_eq!(s.playout_ms, 0);
         h.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// LRCLIB with a held-back automatic answer (`get`) and two search results: 7 (timed) and 8 (text only).
+    #[derive(Clone, Default)]
+    struct SearchMock {
+        /// `get` answers only while this is set.
+        open: Arc<AtomicBool>,
+        /// The automatic lookup finds record 42 (else nothing).
+        auto_hit: bool,
+        gets: Arc<AtomicUsize>,
+        searches: Arc<AtomicUsize>,
+    }
+
+    impl LrclibApi for SearchMock {
+        fn get(&self, q: &GetQuery) -> Result<Option<Record>, NetError> {
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            let end = Instant::now() + Duration::from_secs(10);
+            while !self.open.load(Ordering::SeqCst) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if self.auto_hit { Mock { duration_s: 254.0 }.get(q) } else { Err(NetError::Server(503)) }
+        }
+        fn get_by_id(&self, _id: i64) -> Result<Option<Record>, NetError> {
+            Err(NetError::Server(503))
+        }
+        fn search_q(&self, q: &str) -> Result<Vec<Record>, NetError> {
+            self.searches.fetch_add(1, Ordering::SeqCst);
+            if q == "down" {
+                return Err(NetError::Server(503));
+            }
+            let r = |id: i64, synced: Option<&str>| Record {
+                id,
+                track_name: Some("Other \"Song\"\n\u{7c73}".into()),
+                artist_name: Some("Somebody".repeat(60)),
+                duration: Some(200.0),
+                plain_lyrics: Some(format!("words {id}")),
+                synced_lyrics: synced.map(str::to_string),
+                ..Default::default()
+            };
+            Ok(vec![r(8, None), r(7, Some("[00:01.00] picked line\n[03:20.00] end"))])
+        }
+        fn search_fields(&self, _t: &str, _a: Option<&str>) -> Result<Vec<Record>, NetError> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn searched(h: &EngineHandle, text: &str) -> Arc<SearchView> {
+        let before = h.snapshot().search.as_ref().map(|s| s.id);
+        h.cmd(Cmd::Search(text.into()));
+        let s = wait_for(h, 5, |s| s.search.as_ref().is_some_and(|x| Some(x.id) != before && x.state != SearchState::Busy));
+        s.search.clone().expect("a finished search")
+    }
+
+    fn pick(h: &EngineHandle, search: u64, id: &str) {
+        h.cmd(Cmd::PickResult { search, id: id.into() });
+    }
+
+    #[test]
+    fn a_pick_beats_the_running_lookup_and_is_found_after_a_restart() {
+        let dir = temp_dir("pickrun");
+        let api = SearchMock { auto_hit: true, ..Default::default() };
+        let h = engine_in(&dir, Some(Box::new(api.clone())));
+        play_airplay(&h, "Mariela!?", "Chek", 253_600, 30);
+        wait_for(&h, 5, |_| api.gets.load(Ordering::SeqCst) > 0);
+        let found = searched(&h, "somebody other song");
+        assert_eq!(found.hits.iter().map(|x| (x.id.as_str(), x.synced)).collect::<Vec<_>>(), [("lrclib:7", true), ("lrclib:8", false)]);
+        assert_eq!(found.hits[0].title, "Other \"Song\" \u{7c73}", "one line");
+        assert_eq!(found.hits[0].artist.len(), 120);
+        pick(&h, found.id, "lrclib:7");
+        pick(&h, found.id, "lrclib:7"); // double click
+        let s = wait_for(&h, 5, |s| s.lyric.shown);
+        assert_eq!((s.lyric.cur.as_deref(), s.lyric.id.as_deref(), s.lyric.picked), (Some("picked line"), Some("lrclib:7"), true));
+        // The automatic answer arrives now: the pick stays.
+        api.open.store(true, Ordering::SeqCst);
+        let s = wait_for(&h, 5, |s| s.lyric.candidates == 2);
+        assert_eq!((s.lyric.candidates, s.lyric.id.as_deref(), s.lyric.picked), (2, Some("lrclib:7"), true));
+        h.shutdown();
+
+        // Next time, offline.
+        let h = engine_in(&dir, None);
+        play_airplay(&h, "Mariela!?", "Chek", 253_600, 30);
+        let s = wait_for(&h, 5, |s| s.lyric.shown);
+        assert_eq!((s.lyric.cur.as_deref(), s.lyric.picked), (Some("picked line"), true));
+        h.shutdown();
+
+        // Back to automatic; the results stay for another pick.
+        let h = engine_in(&dir, Some(Box::new(api)));
+        play_airplay(&h, "Mariela!?", "Chek", 253_600, 30);
+        wait_for(&h, 5, |s| s.lyric.picked);
+        let again = searched(&h, "other song");
+        h.cmd(Cmd::AutoLyrics);
+        h.cmd(Cmd::AutoLyrics);
+        let s = wait_for(&h, 5, |s| s.lyric.id.as_deref() == Some("lrclib:42"));
+        assert_eq!((s.lyric.id.as_deref(), s.lyric.picked), (Some("lrclib:42"), false));
+        assert_eq!(s.search.as_ref().map(|x| x.id), Some(again.id));
+        pick(&h, again.id, "lrclib:7");
+        assert!(wait_for(&h, 5, |s| s.lyric.picked).lyric.picked);
+        // "Wrong lyrics" drops a pick like any other match.
+        h.cmd(Cmd::WrongLyrics);
+        let s = wait_for(&h, 5, |s| s.lyric.id.as_deref() == Some("lrclib:42"));
+        assert_eq!((s.lyric.id.as_deref(), s.lyric.picked), (Some("lrclib:42"), false));
+        h.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_pick_before_the_lookup_starts_is_saved_too() {
+        let dir = temp_dir("pickearly");
+        let api = SearchMock { auto_hit: true, ..Default::default() };
+        let h = engine_in(&dir, Some(Box::new(api.clone())));
+        play_airplay(&h, "Mariela!?", "Chek", 253_600, 30);
+        wait_for(&h, 5, |s| s.track.is_some());
+        let found = searched(&h, "other");
+        pick(&h, found.id, "lrclib:7");
+        wait_for(&h, 5, |s| s.lyric.picked);
+        std::thread::sleep(LOOKUP_DEBOUNCE_AIRPLAY + Duration::from_millis(300));
+        let s = h.snapshot();
+        assert_eq!((s.lyric.id.as_deref(), s.lyric.picked, s.lyric.shown), (Some("lrclib:7"), true, true));
+        assert_eq!(api.gets.load(Ordering::SeqCst), 0, "the lookup finds the pick, no request");
+        h.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_pick_works_when_the_lookup_failed() {
+        let dir = temp_dir("pickfail");
+        let api = SearchMock { open: Arc::new(AtomicBool::new(true)), ..Default::default() };
+        let h = engine_in(&dir, Some(Box::new(api)));
+        play_airplay(&h, "Mariela!?", "Chek", 253_600, 30);
+        let s = wait_for(&h, 5, |s| s.lyric.kind == StatusKind::NotFound);
+        assert_eq!(s.lyric.kind, StatusKind::NotFound);
+        let failed = searched(&h, "down");
+        assert!(failed.state == SearchState::Failed && failed.hits.is_empty());
+        let found = searched(&h, "other");
+        pick(&h, failed.id, "lrclib:7"); // from the older list
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!h.snapshot().lyric.picked);
+        pick(&h, found.id, "lrclib:7");
+        let s = wait_for(&h, 5, |s| s.lyric.shown);
+        assert_eq!((s.lyric.cur.as_deref(), s.lyric.picked), (Some("picked line"), true));
+        h.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_click_after_the_song_changed_ties_nothing() {
+        let dir = temp_dir("pickchange");
+        let api = SearchMock { open: Arc::new(AtomicBool::new(true)), ..Default::default() };
+        let h = engine_in(&dir, Some(Box::new(api.clone())));
+        play_airplay(&h, "Mariela!?", "Chek", 253_600, 30);
+        wait_for(&h, 5, |s| s.track.is_some());
+        let found = searched(&h, "other");
+        // The song changes and the click comes in the same moment, then once more later.
+        let next = TrackMeta { title: Some("Next one".into()), artist: Some("Chek".into()), duration_ms: Some(180_000), ..Default::default() };
+        h.sender().send(Msg::Ap(ApMsg::Metadata(next))).unwrap();
+        pick(&h, found.id, "lrclib:7");
+        let s = wait_for(&h, 5, |s| s.track.as_ref().is_some_and(|t| t.title == "Next one") && s.lyric.kind == StatusKind::NotFound);
+        assert!(s.search.is_none(), "results of the song before are gone");
+        pick(&h, found.id, "lrclib:7");
+        std::thread::sleep(Duration::from_millis(200));
+        let s = h.snapshot();
+        assert_eq!((s.lyric.id.as_deref(), s.lyric.picked), (None, false));
+        // Lyrics switched off: nothing is sent.
+        let sent = api.searches.load(Ordering::SeqCst);
+        h.cmd(Cmd::SetLyricsEnabled(false));
+        h.cmd(Cmd::Search("other".into()));
+        let s = wait_for(&h, 1, |s| s.search.is_some());
+        assert!(s.search.is_none() && api.searches.load(Ordering::SeqCst) == sent);
+        h.shutdown();
+        let svc = LyricsService::with_backends(LyricsConfig { dir: Some(dir.clone()), ..LyricsConfig::default() }, None);
+        let next = TrackQuery { app: "AirPlay".into(), title: "Next one".into(), artist: Some("Chek".into()), album: None, duration_ms: Some(180_000) };
+        assert!(!svc.lookup(&next).picked);
         let _ = std::fs::remove_dir_all(dir);
     }
 

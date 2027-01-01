@@ -54,6 +54,8 @@ pub struct Settings {
     /// Volume boost of AirLink's own output in dB (-12..12), and auto level.
     pub boost_db: f32,
     pub auto_level: bool,
+    /// Ask phones to send the audio to the same port as the sync packets (for networks that block the other).
+    pub shared_port: bool,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -77,6 +79,7 @@ impl Default for Settings {
             shuffle: false,
             boost_db: 0.0,
             auto_level: false,
+            shared_port: false,
             extra: BTreeMap::new(),
         }
     }
@@ -98,6 +101,7 @@ impl std::fmt::Debug for Settings {
             .field("shuffle", &self.shuffle)
             .field("boost_db", &self.boost_db)
             .field("auto_level", &self.auto_level)
+            .field("shared_port", &self.shared_port)
             .finish()
     }
 }

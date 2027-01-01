@@ -3,6 +3,9 @@
 {"t":"answer","id":5,"answer":"deny"}
 {"t":"answer","id":6,"answer":"block"}
 {"t":"resync"}
+{"t":"place_line","place":1800000000123,"line":2,"ms":61500}
+{"t":"place_line","place":1800000000123,"line":0,"ms":null}
+{"t":"place_clear","place":1800000000123}
 {"t":"wrong_lyrics"}
 {"t":"set_mode","mode":"allowlist"}
 {"t":"set_password","password":"p\"w\\x"}

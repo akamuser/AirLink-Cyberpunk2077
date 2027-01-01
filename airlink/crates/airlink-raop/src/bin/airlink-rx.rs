@@ -16,15 +16,17 @@
 //! override it and are saved back. `--password ""` removes the password.
 //! In Ask mode the prompt appears on the console: answer Y (once), A (always),
 //! N (deny) or B (block), optionally followed by the request number.
+//! --let-go-test: which goodbye makes an iPhone go back to its own speaker? Asks on the console.
 //! --auto-answer once|always|deny|block [--auto-delay-ms N] is TEST ONLY.
 
 use airlink_raop::access::{Access, AccessConfig, ApprovalAnswer, Approver, FixedApprover, SystemLookup};
 use airlink_raop::console::ConsoleApprover;
+use airlink_raop::dacp::Remote;
 use airlink_raop::dmap::TrackMeta;
 use airlink_raop::dump::Dump;
 use airlink_raop::mdns::{self, Backend, ServiceSpec};
 use airlink_raop::rtp::PcmSink;
-use airlink_raop::server::{self, Config, Events, Server, SessionInfo};
+use airlink_raop::server::{self, Closer, Config, Events, Manner, Server, SessionInfo};
 use airlink_raop::wav::WavWriter;
 use airlink_raop::{log, logx};
 use std::fs;
@@ -40,6 +42,7 @@ struct Args {
     mac: [u8; 6],
     model: String,
     loopback: bool,
+    let_go_test: bool,
     /// Local HTTP stream port (127.0.0.1 only); None = off.
     stream_port: Option<u16>,
     /// Stream buffer before playout. Measured 2026-12-13: iPhone audio arrives
@@ -72,6 +75,7 @@ fn parse_args() -> Args {
         mac: server::default_mac(),
         model: "AirLink1,1".into(),
         loopback: false,
+        let_go_test: false,
         stream_port: Some(7000),
         stream_ms: 150,
         ip: None,
@@ -100,6 +104,7 @@ fn parse_args() -> Args {
             }),
             "--model" => a.model = val(),
             "--loopback" => a.loopback = true,
+            "--let-go-test" => a.let_go_test = true,
             "--stream-port" => a.stream_port = Some(val().parse().unwrap_or_else(|_| usage())),
             "--no-stream" => a.stream_port = None,
             "--stream-ms" => a.stream_ms = val().parse().unwrap_or_else(|_| usage()),
@@ -305,6 +310,224 @@ impl Events for App {
     }
 }
 
+// ------------------------------------------------------ the let-go test
+
+/// Takes the sound and does nothing with it.
+struct Silent;
+impl PcmSink for Silent {
+    fn pcm(&mut self, _: &[i16]) {}
+}
+struct Quiet;
+impl Events for Quiet {
+    fn open_sink(&self, _: &SessionInfo) -> Box<dyn PcmSink> {
+        Box::new(Silent)
+    }
+}
+
+/// How long the music plays before a goodbye: the phone's remote control is found, the session is in full swing.
+const SETTLE: Duration = Duration::from_secs(9);
+const WAYS: usize = 5;
+
+/// One receiver of the test.
+struct TestReceiver {
+    closer: Closer,
+    advert: mdns::Advert,
+}
+
+impl TestReceiver {
+    fn start(args: &Args, out: &std::path::Path) -> Result<TestReceiver, String> {
+        let access = Access::new(
+            AccessConfig { mode: airlink_raop::access::Mode::Open, ..Default::default() },
+            None,
+            Arc::new(FixedApprover { answer: ApprovalAnswer::Once, delay: Duration::ZERO }),
+            Arc::new(SystemLookup),
+        );
+        let cfg = Config { name: args.name.clone(), mac: args.mac, shared_port: Default::default() };
+        let srv = Dump::open(out)
+            .map_err(|e| e.to_string())
+            .and_then(|d| Server::bind(args.port, args.loopback, cfg, d, Arc::new(Quiet), Arc::new(access)))
+            .map_err(|e| format!("The receiver could not start: {e}"))?;
+        let advert = mdns::advertise(&ServiceSpec::raop(&args.name, args.mac, srv.port, &args.model, false), args.mdns)
+            .map_err(|e| format!("The phone cannot see the receiver: {e}"))?;
+        let closer = srv.closer();
+        std::thread::spawn(move || srv.serve());
+        Ok(TestReceiver { closer, advert })
+    }
+
+    /// What the mod does when the game's window is gone.
+    fn gone(&mut self) {
+        std::thread::scope(|s| {
+            s.spawn(|| self.advert.withdraw());
+            self.closer.close();
+        });
+    }
+}
+
+/// The user and the phone, as the test sees them.
+struct Watch {
+    lines: std::sync::mpsc::Receiver<String>,
+    remote: Option<Remote>,
+    /// The last answer of the phone's remote control: it goes with the phone's session.
+    remote_said: String,
+    way: usize,
+}
+
+impl Watch {
+    /// Tries one way. `act` says goodbye and returns how many seconds that gets to work; 0: the phone does not
+    /// know it. True: the user pressed Enter, the phone is back on its own speaker.
+    fn way(&mut self, how: &str, rx: &mut TestReceiver, act: impl FnOnce(&mut TestReceiver, &dyn Fn(&str) -> bool) -> u64) -> bool {
+        self.way += 1;
+        log!("let-go test: way {}: {how}", self.way);
+        let mut playing = rx.closer.playing();
+        let t0 = Instant::now();
+        let secs = act(rx, &|command| self.remote.as_ref().is_some_and(|r| r.command(command)));
+        match secs {
+            0 => println!("   Way {} of {WAYS}: the iPhone does not know this one.", self.way),
+            _ => println!("   Way {} of {WAYS} ({secs} seconds)", self.way),
+        }
+        let mut asked = Instant::now();
+        while t0.elapsed() < Duration::from_secs(secs) {
+            if self.lines.recv_timeout(Duration::from_millis(50)).is_ok() {
+                log!("let-go test: BACK on the phone, way {}, {} ms into it", self.way, t0.elapsed().as_millis());
+                return true;
+            }
+            if playing != rx.closer.playing() {
+                playing = !playing;
+                log!("let-go test: session {}, {} ms into way {}", if playing { "started" } else { "ended" }, t0.elapsed().as_millis(), self.way);
+            }
+            if asked.elapsed() > Duration::from_secs(1) {
+                self.ask_remote();
+                asked = Instant::now();
+            }
+        }
+        false
+    }
+
+    /// Writes down when the phone's remote control says something else than before.
+    fn ask_remote(&mut self) {
+        let Some(r) = &self.remote else { return };
+        let said = r.answer("getproperty?properties=dmcp.volume");
+        if said != self.remote_said {
+            log!("let-go test: the phone's remote control now says: {said}");
+            self.remote_said = said;
+        }
+    }
+
+    /// Waits until a phone has been playing to us for a while. True: before it did, the user pressed Enter, so
+    /// the last way did work, only later.
+    fn connected(&mut self, rx: &TestReceiver) -> bool {
+        let mut since = None;
+        while since.is_none_or(|t: Instant| t.elapsed() < SETTLE) {
+            std::thread::sleep(Duration::from_millis(100));
+            match (rx.closer.playing(), since) {
+                (true, None) => {
+                    println!("   Connected. Keep the music playing and keep the list of speakers open.");
+                    log!("let-go test: the phone plays to us");
+                    self.remote = rx.closer.remote();
+                    since = Some(Instant::now());
+                }
+                (false, Some(_)) => {
+                    log!("let-go test: the phone left before the next way");
+                    since = None;
+                }
+                (false, None) if self.way > 0 && self.lines.try_recv().is_ok() => {
+                    log!("let-go test: BACK on the phone, when way {} was over", self.way);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        self.ask_remote();
+        while self.lines.try_recv().is_ok() {} // pressed too early
+        false
+    }
+
+    fn pick_again(&mut self, args: &Args, rx: &TestReceiver, nth: u32) -> bool {
+        println!("\n   Not yet. On the iPhone pick \"iPhone\" as the speaker, then pick \"{}\" again (time {nth} of 2).\n   The music must play.", args.name);
+        log!("let-go test: asked to pick the speaker again");
+        self.connected(rx)
+    }
+
+    /// The ways, best first: what the mod can do in the moment it has, then what would need a program that
+    /// outlives the game. What ends a session gets one of its own, or it spoils the next way: in the run of
+    /// 2026-12-31 the phone had given up on RTSP after a 454, before the two ways that ended the connection.
+    ///
+    /// Not tried any more, an iPhone (iOS 27) does not care: `device-prevent-playback` and `device-busy` over
+    /// DACP, `Audio-Jack-Status: disconnected`, a 454 to every request, an orderly end (FIN) of the connection.
+    fn try_all(&mut self, args: &Args, out: &std::path::Path) -> Result<bool, String> {
+        let mut rx = TestReceiver::start(args, out)?;
+        println!("\nPhone test, about 2 and a half minutes. The music is NOT played on the PC, that is normal.\n");
+        println!("1. Play music on the iPhone and pick the speaker \"{}\".", args.name);
+        println!("2. Press Enter HERE the moment the iPhone goes back to its own speaker by itself.\n   If it does not, press nothing, the test goes on by itself.\n");
+        self.connected(&rx);
+        if args.mdns != Backend::Off {
+            // Only now: it shares the port of Windows' mDNS service, which had to find the phone's remote control.
+            airlink_raop::watch::start(&ServiceSpec::raop(&args.name, args.mac, 0, "", false).instance);
+        }
+        // With iTunes' remote control one can choose the speakers; 0 is the sender's own.
+        let worked = self.way("told over DACP to play on its own speaker", &mut rx, |_, dacp| {
+            let knows = dacp("getspeakers") | dacp("setspeakers?speaker-id=0");
+            if knows { 8 } else { 0 }
+        }) || self.way("receiver gone, connection reset (what the mod does)", &mut rx, |rx, _| {
+            rx.gone();
+            22
+        });
+        if worked {
+            rx.gone();
+            return Ok(true);
+        }
+
+        rx = TestReceiver::start(args, out)?;
+        // An iPhone that cannot connect to a speaker it sees goes back to itself (Sonos forum, topic 6931607).
+        let worked = self.pick_again(args, &rx, 1) || self.way("connection reset, receiver still there, refuses the phone", &mut rx, |rx, _| {
+            rx.closer.set_manner(Manner::Refuse);
+            rx.closer.end_connections();
+            15
+        }) || self.way("the same, and the phone is made to connect again (pause, play)", &mut rx, |_, dacp| {
+            let paused = dacp("pause");
+            std::thread::sleep(Duration::from_secs(2));
+            if dacp("play") || paused { 14 } else { 0 }
+        });
+        if worked {
+            rx.gone();
+            return Ok(true);
+        }
+
+        rx.closer.set_manner(Manner::Normal);
+        let worked = self.pick_again(args, &rx, 2) || self.way("like a power cut: nothing is answered, nothing is closed", &mut rx, |rx, _| {
+            rx.closer.set_manner(Manner::Silent);
+            rx.closer.end_audio();
+            30
+        });
+        rx.gone();
+        Ok(worked)
+    }
+}
+
+/// Says goodbye to a phone in one way after the other, until the user says that it is back on its own speaker.
+fn let_go_test(args: &Args, out: &std::path::Path) {
+    let (tx, lines) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for l in std::io::stdin().lines().map_while(Result::ok) {
+            if tx.send(l.trim().to_lowercase()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut w = Watch { lines, remote: None, remote_said: String::new(), way: 0 };
+    match w.try_all(args, out) {
+        Err(e) => return println!("{e}"),
+        Ok(true) => log!("let-go test: over, worked: way {}", w.way),
+        Ok(false) => {
+            log!("let-go test: over, nothing worked");
+            println!("\nOne question: pause the music on the iPhone and press play again, without picking a speaker.\nAfter 10 seconds, does it come out of the iPhone itself? (y / n, then Enter)");
+            let a = w.lines.recv().unwrap_or_default();
+            log!("let-go test: plays on the phone itself after play: {a:?}");
+        }
+    }
+    println!("\nDone, thank you. Tell Claude that the test is finished. You can close this window.");
+}
+
 static ADVERT: Mutex<Option<mdns::Advert>> = Mutex::new(None);
 
 fn main() {
@@ -316,6 +539,9 @@ fn main() {
     let out = std::path::absolute(&args.out).unwrap_or(args.out.clone());
     if let Ok(f) = fs::OpenOptions::new().create(true).append(true).open(out.join("airlink-rx.log")) {
         logx::set_log_file(f);
+    }
+    if args.let_go_test {
+        return let_go_test(&args, &out);
     }
     let mac_hex: String = args.mac.iter().map(|b| format!("{b:02X}")).collect();
     log!("airlink-rx {} starting: name {:?}, mac {mac_hex}, output {}", env!("CARGO_PKG_VERSION"), args.name, out.display());
@@ -392,7 +618,7 @@ fn main() {
         }
     });
     let app = Arc::new(App { out: out.clone(), stream, stems: Default::default(), art_count: Mutex::new(0) });
-    let srv = match Server::bind(args.port, args.loopback, Config { name: args.name.clone(), mac: args.mac }, dump, app, access) {
+    let srv = match Server::bind(args.port, args.loopback, Config { name: args.name.clone(), mac: args.mac, shared_port: Default::default() }, dump, app, access) {
         Ok(s) => s,
         Err(e) => {
             log!("startup failed: {e}");

@@ -1,11 +1,13 @@
 //! The display gate (HANDOFF 3.7) and the pure helpers around it: trusted
-//! match, which lyric line to show, status text.
+//! match, fitting length, which lyric line to show, status text.
 
-use airlink_lyrics::text::fold;
+use airlink_lyrics::text::{fold, same_artist};
 use airlink_lyrics::{clean, Lyrics};
 
 /// Duration tolerance of a trusted match.
 pub const TRUST_DURATION_MS: u64 = 2_000;
+/// Lyrics run without waiting for the audio check when their length is less than this off.
+pub const RUN_DURATION_MS: u64 = 3_000;
 /// Confidence at or above which the label says "high".
 pub const HIGH_CONFIDENCE: f32 = 0.75;
 
@@ -26,6 +28,8 @@ pub enum Timing {
     Aligned,
     /// Plain song position (plus a remembered offset, if any).
     SongPosition,
+    /// Song position, and the line times themselves are guessed (lyrics without times).
+    Estimated,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,26 +55,39 @@ pub struct GateInput {
     pub trusted: bool,
     /// Remembered in the match memory, or picked by the user.
     pub confirmed: bool,
+    /// Names and length fit ([`length_fits`]): enough to show the lyrics, not to call them identified.
+    pub fits: bool,
+    /// The line times are a guess: there is nothing the aligner could check.
+    pub estimated: bool,
     /// The source reports a song position.
     pub pos_known: bool,
 }
 
 /// HANDOFF 3.7: aligner confident -> show (synced); else trusted match ->
-/// show from the song position; else user-confirmed -> show; else nothing.
+/// show from the song position; else user-confirmed -> show; else names and
+/// length fit -> show, unless the audio has no voice; else nothing.
 pub fn decide(i: &GateInput) -> Gate {
     if !i.pos_known {
         return Gate::Hide(HideWhy::WaitingPosition);
     }
+    if i.estimated {
+        return Gate::Show(Timing::Estimated);
+    }
     if i.align == AlignKind::Synced {
         return Gate::Show(Timing::Aligned);
     }
-    if i.trusted || i.confirmed {
+    if i.trusted || i.confirmed || (i.fits && i.align != AlignKind::Instrumental) {
         return Gate::Show(Timing::SongPosition);
     }
     match i.align {
         AlignKind::None | AlignKind::Guessing => Gate::Hide(HideWhy::Checking),
         _ => Gate::Hide(HideWhy::NotConfirmed),
     }
+}
+
+/// Both lengths are known and less than [`RUN_DURATION_MS`] apart (user decision 2026-12-31).
+pub fn length_fits(song_ms: Option<u64>, lyrics_ms: Option<u64>) -> bool {
+    matches!((song_ms, lyrics_ms), (Some(a), Some(b)) if a > 0 && b > 0 && a.abs_diff(b) < RUN_DURATION_MS)
 }
 
 /// What the player reports (the part that matters for trust).
@@ -93,7 +110,9 @@ pub struct TrustInput<'a> {
 /// - Other source (a browser playing SoundCloud or YouTube): the names exactly as
 ///   reported must equal the lyrics' names (case, accents and punctuation folded,
 ///   nothing cleaned away). "Song (Official Video)" or a channel name as artist
-///   still waits for the audio check. User decision 2026-12-14.
+///   is not trusted. User decision 2026-12-14.
+/// - Spaces in the artist do not count: SoundCloud says "fayewebster". In the title
+///   they do ("Nowhere", "Now Here").
 pub fn trusted_match(t: &TrustInput<'_>) -> bool {
     if t.src_artist.trim().is_empty() || t.src_title.trim().is_empty() {
         return false;
@@ -105,21 +124,20 @@ pub fn trusted_match(t: &TrustInput<'_>) -> bool {
         return false;
     }
     let cand_title = fold(t.cand_title);
-    let cand_artist = fold(t.cand_artist);
-    if cand_title.is_empty() || cand_artist.is_empty() {
+    if cand_title.is_empty() {
         return false;
     }
     if !t.clean_source {
-        return fold(t.src_title) == cand_title && fold(t.src_artist) == cand_artist;
+        return fold(t.src_title) == cand_title && same_artist(t.src_artist, t.cand_artist);
     }
     let title_ok = fold(t.src_title) == cand_title || {
         // "Song (Remastered 2011)", "Song - Live" etc. on the sender side.
         let c = clean(t.src_title, None);
         fold(&c.title) == cand_title || c.title_variants.iter().any(|v| fold(v) == cand_title)
     };
-    let artist_ok = fold(t.src_artist) == cand_artist || {
+    let artist_ok = same_artist(t.src_artist, t.cand_artist) || {
         let c = clean("x", Some(t.src_artist));
-        c.artist_candidates.iter().any(|v| fold(v) == cand_artist)
+        c.artist_candidates.iter().any(|v| same_artist(v, t.cand_artist))
     };
     title_ok && artist_ok
 }
@@ -165,6 +183,7 @@ pub enum StatusKind {
     Searching,
     Synced,
     SongPosition,
+    Estimated,
     Checking,
     Hidden,
     Instrumental,
@@ -179,7 +198,7 @@ mod tests {
     use super::*;
 
     fn gi(align: AlignKind, trusted: bool, confirmed: bool, pos: bool) -> GateInput {
-        GateInput { align, trusted, confirmed, pos_known: pos }
+        GateInput { align, trusted, confirmed, fits: false, estimated: false, pos_known: pos }
     }
 
     #[test]
@@ -193,6 +212,48 @@ mod tests {
         assert_eq!(decide(&gi(Unsure, false, false, true)), Gate::Hide(HideWhy::NotConfirmed));
         assert_eq!(decide(&gi(Instrumental, false, false, true)), Gate::Hide(HideWhy::NotConfirmed));
         assert_eq!(decide(&gi(Synced, true, true, false)), Gate::Hide(HideWhy::WaitingPosition));
+    }
+
+    #[test]
+    fn a_fitting_length_shows_until_the_audio_has_no_voice() {
+        use AlignKind::*;
+        let g = |align, pos| decide(&GateInput { fits: true, ..gi(align, false, false, pos) });
+        for a in [None, Guessing, Unsure] {
+            assert_eq!(g(a, true), Gate::Show(Timing::SongPosition), "{a:?}");
+        }
+        assert_eq!(g(Synced, true), Gate::Show(Timing::Aligned), "the aligner takes over");
+        assert_eq!(g(Instrumental, true), Gate::Hide(HideWhy::NotConfirmed));
+        assert_eq!(g(Guessing, false), Gate::Hide(HideWhy::WaitingPosition));
+        let e = |pos| decide(&GateInput { estimated: true, ..gi(None, true, true, pos) });
+        assert_eq!((e(true), e(false)), (Gate::Show(Timing::Estimated), Gate::Hide(HideWhy::WaitingPosition)));
+    }
+
+    #[test]
+    fn less_than_three_seconds() {
+        let song = Some(224_709);
+        assert!(length_fits(song, Some(225_000)));
+        assert!(length_fits(song, Some(224_709 + 2_999)) && length_fits(song, Some(224_709 - 2_999)));
+        assert!(!length_fits(song, Some(224_709 + 3_000)) && !length_fits(song, Some(224_709 - 3_000)));
+        assert!(!length_fits(song, Option::None) && !length_fits(Option::None, song) && !length_fits(Option::None, Option::None));
+        assert!(!length_fits(Some(0), Some(1_000)), "0 is not a length");
+    }
+
+    #[test]
+    fn a_glued_artist_name_is_trusted_a_glued_title_is_not() {
+        let t = |artist, title| {
+            trusted_match(&TrustInput {
+                clean_source: false,
+                src_artist: artist,
+                src_title: title,
+                src_duration_ms: Some(224_709),
+                cand_artist: "Faye Webster",
+                cand_title: "In A Good Way",
+                cand_duration_ms: Some(225_000),
+            })
+        };
+        assert!(t("fayewebster", "In A Good Way") && t("faye-webster", "in a good way"));
+        assert!(!t("fayewest", "In A Good Way") && !t("fayewebstermusic", "In A Good Way"));
+        assert!(!t("fayewebster", "InA GoodWay"));
     }
 
     fn ti<'a>(artist: &'a str, title: &'a str, dur: Option<u64>) -> TrustInput<'a> {

@@ -31,7 +31,7 @@ struct Ctl {
     hidden: bool,
     answered_at: Option<f32>,
     search_started: Option<Instant>,
-    picked: Option<usize>,
+    picked: Option<String>,
     log: Vec<String>,
 }
 
@@ -82,7 +82,7 @@ impl Source for FakeSource {
                 k.search_started = Some(Instant::now());
                 k.picked = None;
             }
-            Cmd::PickResult(i) => k.picked = Some(i),
+            Cmd::PickResult { id, .. } => k.picked = Some(id),
             Cmd::Answer { answer, .. } => {
                 k.answered_at = Some(0.0);
                 k.log.push(format!("{answer:?}"));
@@ -258,15 +258,26 @@ fn scene(t_abs: f32, k: &mut Ctl, cover: &Arc<Vec<u8>>) -> Snapshot {
 
     // Search: busy for 1.5 s after a request, then hits. Also pre-filled at 44 s.
     let busy = k.search_started.map(|i| i.elapsed() < Duration::from_millis(1500)).unwrap_or(false);
-    s.search_busy = busy;
-    if !busy && (k.search_started.is_some() || (44.0..52.0).contains(&t)) {
-        s.search_hits = vec![
-            SearchHit { label: "Chek - Mariela!?".into(), duration_ms: Some(254_000), synced: true },
-            SearchHit { label: "Chek - Mariela!? (Live)".into(), duration_ms: Some(301_000), synced: true },
-            SearchHit { label: "Chek feat. Ana - Mariela (Remix)".into(), duration_ms: Some(212_000), synced: false },
+    if busy {
+        s.search = Some(Arc::new(SearchView { id: 1, state: SearchState::Busy, hits: Vec::new() }));
+    } else if k.search_started.is_some() || (44.0..52.0).contains(&t) {
+        let hit = |id: &str, artist: &str, title: &str, ms: u64, synced: bool| SearchHit {
+            id: id.into(),
+            title: title.into(),
+            artist: artist.into(),
+            album: String::new(),
+            duration_ms: Some(ms),
+            synced,
+            text: true,
+        };
+        let hits = vec![
+            hit("lrclib:1", "Chek", "Mariela!?", 254_000, true),
+            hit("lrclib:2", "Chek", "Mariela!? (Live)", 301_000, true),
+            hit("lrclib:3", "Chek feat. Ana", "Mariela (Remix)", 212_000, false),
         ];
-        if let Some(i) = k.picked {
-            s.notice = Some(format!("Picked result {}", i + 1));
+        s.search = Some(Arc::new(SearchView { id: 1, state: SearchState::Done, hits }));
+        if let Some(id) = &k.picked {
+            s.notice = Some(format!("Picked {id}"));
         }
     }
     let _ = ApprovalAnswer::Once;

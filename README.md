@@ -8,7 +8,8 @@ lyrics shown as in-game subtitles.
 - **A real station:** 404.0 AirLink sits in the car radio list and in the pocket radio on foot. It plays at
   the game's radio volume and stops when you switch the radio off or change station.
 - **Synced lyrics** from [LRCLIB](https://lrclib.net), shown like dialogue subtitles: the artist's name in
-  red, the lyric in blue. You can switch to an overlay instead, or turn them off.
+  red, the lyric in blue. In every language the game has a font for: Japanese, Korean,
+  Chinese, Cyrillic, Arabic, Persian, Hebrew, Thai, Greek and more. You can turn them off.
 - **Self-contained:** AirLink runs inside the game. There is no extra program to start and nothing in the
   tray, and it ends with the game.
 
@@ -66,10 +67,16 @@ On foot, the same station is in the pocket radio's list.
 - **Volume boost** (-12 to +12 dB) and **Auto level**, which evens out quiet and loud songs. A limiter keeps
   boosted songs from distorting. These work for the Music folder and iPhone sources (PC apps play through
   Windows, so use the app's own volume).
-- **Lyrics:** Subtitles / Overlay / Off.
+- **Lyrics:** Subtitles / Off.
   - **Timing** moves the lyrics earlier if they come in late (default -1000 ms).
   - **Wrong lyrics** asks for another match.
-  - For the overlay: height and size.
+  - **Search lyrics:** type the song (artist, title or both), press **Search** and click the right result. AirLink
+    remembers it for that song, also offline. Results marked "text only" have no timing and cannot be used, unless their length fits the song: those say "estimated timing", and AirLink spreads the lines over the song, so they can be several seconds off until you place some of them.
+  - **Place the lyrics** (only for lyrics without timing) shows a picture of the song's sound with a mark for every line. Drag a mark to where the line is sung, or press **Starts now** when you hear it. AirLink spreads the other lines between the ones you placed and remembers them.
+  - **Back to automatic lyrics** (shown when you picked the lyrics) drops your pick.
+  - **Hide each line after** a number of seconds (default 3, from 1 to 30), or keep it until the next line.
+  - **Singer:** the name shown and the colours of the name and the lyrics, for all singers or only the artist
+    that is playing. The game's own dialogue is never changed.
 - **Start on AirLink in vehicles.**
 
 **Key bindings** (CET > Bindings > AirLink), all optional:
@@ -96,7 +103,7 @@ Settings > Accessibility > Subtitles, and the menu tells you if that setting is 
 | Where | What |
 |---|---|
 | `%APPDATA%\AirLink\settings.json` | Source, music folder, shuffle, iPhone access and name |
-| `%APPDATA%\AirLink\lyrics\` | Lyrics cache |
+| `%APPDATA%\AirLink\lyrics\` | Lyrics cache, and which lyrics belong to which song (your picks too) |
 | `%APPDATA%\AirLink\logs\` | AirLink's daily log |
 | `bin\x64\plugins\AirLink-asi.log` | Start-up log of AirLink.asi |
 | `bin\x64\plugins\cyber_engine_tweaks\mods\AirLink\prefs.json` | In-game preferences (lyrics style, timing, ...) |
@@ -105,10 +112,15 @@ Settings > Accessibility > Subtitles, and the menu tells you if that setting is 
 
 - **The menu says "AirLink is not running":** check that `bin\x64\plugins\AirLink.asi` is there and that CET
   works. Look in `AirLink-asi.log` next to it.
-- **No subtitles:** switch on dialogue subtitles in the game settings, or pick **Overlay** in the menu.
+- **No subtitles:** the lyrics show only while **404.0 AirLink** is the station that plays. Also switch on dialogue subtitles
+  in the game settings.
 - **Lyrics early or late:** use **Timing** in the menu.
 - **iPhone doesn't see "Night City Radio":** see [the iPhone can't find AirLink](#the-iphone-cant-find-airlink-windows-firewall) below.
-- **A song has no lyrics:** LRCLIB may not have it. Synced lyrics only show when a trusted match is found.
+- **The iPhone's song info and lyrics show up, but there is no sound:** the menu says "no sound is arriving".
+  Restart the iPhone and turn off VPNs, then try **iPhone settings > One port for sound** and pick AirLink on
+  the iPhone again. Still silent? Send the log (see below).
+- **A song has no lyrics, or the wrong ones:** try **Search lyrics** in the menu. LRCLIB may not have the song.
+  Without a pick of yours, synced lyrics only show when a trusted match is found.
 - **Bug reports:** include the AirLink log from `%APPDATA%\AirLink\logs` and any `[AirLink]` lines from the
   CET console.
 
@@ -137,6 +149,7 @@ Still not showing up:
 
 - The PC and the iPhone must be on the **same network** (same router, not the guest Wi-Fi). A PC on Ethernet
   is fine.
+- **IPv4 and IPv6** both work; there is nothing to set up.
 - Routers with **AP / client isolation** switched on, or a separate VLAN, block AirPlay discovery.
 - A third-party antivirus firewall needs the same exception for `Cyberpunk2077.exe`.
 

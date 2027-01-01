@@ -61,7 +61,10 @@ fn main() {
     let svc = LyricsService::new(cfg);
 
     if flag(&args, "--search") {
-        let v = svc.search_manual(artist.as_deref().unwrap_or(""), &title);
+        let v = svc.search_text(&format!("{} {title}", artist.as_deref().unwrap_or("")), None).unwrap_or_else(|e| {
+            println!("error: {e}");
+            Vec::new()
+        });
         println!("{} result(s)", v.len());
         for c in &v {
             println!(
@@ -76,9 +79,6 @@ fn main() {
                 c.lyrics.plain.is_some(),
                 c.lyrics.instrumental
             );
-        }
-        if let Some(e) = svc.last_error() {
-            println!("error: {e}");
         }
         return;
     }

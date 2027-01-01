@@ -277,7 +277,7 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        match Server::bind(args.port, args.loopback, Config { name: args.name.clone(), mac: args.mac }, dump, events, access) {
+        match Server::bind(args.port, args.loopback, Config { name: args.name.clone(), mac: args.mac, shared_port: Default::default() }, dump, events, access) {
             Ok(srv) => {
                 ctl.start_advert(srv.port);
                 log!("ready: pick {:?} as the AirPlay speaker on the phone", args.name);

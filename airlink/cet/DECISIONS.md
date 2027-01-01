@@ -242,3 +242,205 @@ Decisions:
 - Public release: the user's name and the iPhone's real MAC were removed from examples and tests; release
   binaries are built with `--remap-path-prefix` (no local paths); `tools/export-public.ps1` copies the
   public files into a separate folder for a clean public repository (this repo stays private).
+
+## 21. Update 2026-12-31: The singer's name and colours (`airlink_singer.lua`)
+
+The user wants to change the singer's name and the subtitle colours. `scnDialogLineData` has no colour field,
+so the colours go on the widgets of our own lines.
+
+**Evidence, scripts** (own decompile of the installed `final.redscripts` of 2.51; line numbers of that file):
+- `SubtitleLineLogicController.SetLineData` L455928 fills a line of the main subtitles (dialogue and ours). First
+  it keeps the data: `m_lineData = lineData`, so the controller itself says which line it shows. For
+  `OwnerlessRegular` (the last `else`) it writes `m_speakerNameWidget` and `m_subtitleWidget`, then `SetText` and
+  the library animation "intro". It sets a state only for `Narrator` lines and never a tint.
+- It is called right after the widget is spawned (`OnLineSpawned` L294362) or for an id that is already on
+  screen (`SpawnDialogLine` L294344). So "after SetLineData" is before the line is drawn for the first time.
+- No pooling in the scripts: `CreateLine` L454881 spawns a new "Line" for every new id, `OnHideLine` removes the
+  widget (`RemoveChild`). Whether the engine recycles widgets below that is not visible, hence the sweep below.
+- Overhead chatter uses another class (`ChatterLineLogicController` L464433) with its own `SetLineData`: not hooked.
+- Text size and background: `SetupSettings` L455914 only sets font sizes and opacities, on any line. Not touched.
+
+**Evidence, widgets** (`base\gameplay\gui\widgets\subtitles\subtitles.inkwidget` and `subtitles_animations.inkanim`,
+read with WolvenKit):
+- `speakerNameWidget` -> text "speakerName", `tintColor` bound to `MainColors.SubtitleRed` (1.37, 0.44, 0.40);
+  `subtitleWidget` -> "subtitle", bound to `MainColors.SubtitleBlue` (0.37, 0.96, 1.0). The same in all four variants.
+- "intro" animates only transparency and translation, so nothing writes the colour later.
+- The file stores the script fields without `m_` (`lineData`, `speakerNameWidget`): the names CET sees.
+  `airlink_radio.lua` `field` still tries both.
+
+**Evidence, CET 1.39 source** (tag v1.39.0):
+- `Observe` / `ObserveAfter` on a missing class or method does NOT raise: it logs and returns
+  (`FunctionOverride::Override`). So "missing" is detected by the hook never firing.
+- `self` in an observer is a `WeakReference`: keeping it does not keep the widget alive; `IsDefined` says if it is
+  gone. References have no usable `==`, so "is this the same widget?" cannot be asked directly.
+- `CRUID` prints as `CRUID(123ull)`; ids are compared as text because 64 bits do not fit a Lua number.
+- Struct arguments are not type-checked (`ClassConverter::ToRED`): `SetTintColor(HDRColor)` could run the `Color`
+  overload with the wrong memory. The four-number overload is the only one with four arguments, so that is used.
+- `ImGui.ColorEdit3(label, {r, g, b}, flags)` -> `{r, g, b}, changed` (0..1), with a picker pop-up. No sliders needed.
+
+**Design**
+- One `ObserveAfter` on `SetLineData`. The id of the controller's own `lineData` must be one AirLink issued
+  (`airlink_subs.lua` `is_own_id`: between `ID_BASE` and the last id used). Any other line: read the id, return.
+- Paint = `UnbindProperty("tintColor")` + `SetTintColor`. Un-paint = `BindProperty` to the game's style again, which
+  is the original state, not a copied colour. With default colours our lines are not touched at all.
+- Our lines are remembered while their widget exists. On every `SetLineData` (after it) and every change, a
+  remembered controller whose `lineData.id` is not the remembered id any more is un-painted. So a recycled widget
+  loses our colours in the same call that gives it an NPC's line.
+- An error un-paints everything and stops painting until the next choice in the menu; the subtitles go on. The
+  menu says so, also when the hook saw nothing for 3 s after the first line (not when the game's subtitles are off).
+- Name: goes into `speakerName`. A typed name counts after 0.5 s of rest, because a new name re-sends the line
+  (one hide, one show). The artist is passed to the subtitle driver too, so a new song still clears the panel
+  when all singers have the same custom name.
+- "No name" is not offered: with an empty `speakerName` the game asks the (missing) speaker object for one, and
+  it keeps the name widget and its background visible, i.e. an empty dark box in front of the lyrics.
+- Storage: `prefs.json` "singer" = `{ all, artists }`, colours 0..255. `encode_flat` now accepts nested tables as
+  values. An artist's look replaces the general one as a whole; it starts as a copy of what was shown.
+- Artist match: outer spaces and A-Z case are ignored. Lua 5.1 cannot change the case of other letters, so for
+  example Cyrillic names must match exactly.
+- Overlay: uses the lyrics colour, the next line dimmer. No name there (it never had one, and it is one centred line).
+
+**Not proven without the game:** that `UnbindProperty` / `BindProperty` act at once from CET (the game's scripts use
+`BindProperty` this way everywhere, `UnbindProperty` nowhere), and that the hook fires in the user's game build.
+
+**Check in the game** (menu > Singer, dialogue subtitles on, a song with lyrics):
+1. Press a preset: the line on screen changes at once and every new line has the colours. Problem: the line stays
+   red / blue, flashes red / blue first, or the menu says "The game did not take the colours".
+2. Let an NPC talk (or a phone call) while lyrics are up, and again after the song: the NPC's line must be
+   red / blue with their own name. Problem: any other colour there. Then press Reset and report it.
+3. Press Reset: the lyrics are red / blue again, exactly like an NPC's line.
+4. Type a name: about half a second later the line comes back once with the new name. Problem: it blinks again
+   and again, or an old line stays.
+5. "Only <artist>": other artists keep the general look; restart the game and it is still there.
+6. Change text size and background in the game's subtitle settings: the lyrics follow.
+
+## 22. Update 2026-12-31: Search lyrics and pick them (`airlink_search.lua`)
+
+- **Wire:** commands `search_lyrics {text}`, `pick_lyrics {search, id}`, `auto_lyrics`; state.json `lyrics.picked`
+  (its presence tells the Lua mod that AirLink has the feature) and `search {id, state, hits}`, only after a search
+  and only until the song changes. A pick names the search number and the record id, so a click on an older list,
+  or on one from the song before, does nothing. No lyric texts in the file.
+- **One text field, LRCLIB `q=`:** checked live with artist and title mixed: the right song was among the 20 answers
+  each time, also with "(feat. ...)" and "- Remastered 2011" in the text, but in a poor order and with many copies.
+  So AirLink drops copies of the same lyrics and sorts: timed first, then names against the typed text (70 %) and
+  length against the playing song (30 %); 8 results. LRCLIB does not correct typing errors. One request per
+  search, same rate limit as the lookups.
+- **Text-only records** are listed last and cannot be clicked: there is no line timing to show them with.
+- **Memory:** `match-memory.json` entries get `picked` next to `confirmed`. It marks the player's choice and holds what
+  it replaced (the automatic match with its timing, whether the picked lyrics were marked wrong), so "Back to
+  automatic lyrics" restores exactly that. Old files load (no `picked` = automatic). A pick wins over automatic
+  matches and over the user's `.lrc` file, is never re-checked on LRCLIB, and only its timing is updated.
+- **Other sources:** a pick counts for the same title + artist + length (about 2 to 4 s) from any app. Names are compared
+  as reported (case and spaces ignored), not cleaned: "Song (Official Video)" by an uploader is not taken for "Song",
+  because a guess there could tie lyrics to another version. Without an artist or a length it stays with its source.
+- **ImGui:** results are `RadioButton`s (already used in this menu; the active one is the result in use). `EnterReturnsTrue`
+  is used only if the CET build has it; without it the second result of `InputText` means "changed". `Dummy` keeps
+  the height of the list during a new search. All names exist in the installed CET (ImGui 1.91.1); not run in the game.
+
+## 23. Update 2026-12-31: CPU profile, and the stutter it found (`state.json`)
+- Measured with a sampling profiler on a release build (simulated iPhone, a song with lyrics, file IPC active, no game):
+  all AirLink threads together use about 3.5 % of one CPU core. The Lua work of a normal frame is about 7 us, plus
+  about 7 us of drawing with the menu closed and 31 us with it open (plain Lua with stubs, without the game's own calls).
+- **`state.json`:** the first open after a rewrite took 12 ms (median; up to 69 ms), later ones 0.03 to 0.1 ms. The likely
+  cause is the virus scanner checking a changed file on its first open. That open was Lua's, on the game thread, about
+  once a second. AirLink now reads the temp file itself before the rename: Lua's open is 0.12 ms, worst 3.9 ms. The state
+  arrives about 12 ms later instead. Do not remove that read: it looks useless and is not.
+- **`game.json`:** AirLink no longer reads it again (50 times a second) while its time and size are unchanged; it still reads
+  it every 0.5 s in case two writes share a time stamp.
+- Left alone on purpose: the resampling for the HTTP stream also runs without a listener (about 0.4 % of a core). Skipping
+  it would change how a stream client starts, for a gain nobody can notice.
+
+## 24. Update 2026-12-31: the shared files stay open (measured in the real game)
+- Ten minutes of the real game (test.3, AirLink the only CET mod): AirLink's threads 7.2 % of one core, 0.9 % of the game's CPU
+  time. File work of the Lua side was about 1.3 % of the main thread: roughly 1 ms per `io.open`, because CET changes the
+  folder and checks the path around every open, plus the filter drivers and the virus scanner. One wait was about 78 ms.
+- **`state.json`** is now rewritten in place (one write call, filled up with spaces, never shorter) instead of temp file +
+  rename, and Lua opens it once and keeps it open (`read_state`, unbuffered). `end` repeats `seq` as the last field: different
+  numbers mean half-written, and the last good state stays. A file that does not change for 2 s is opened again.
+  On shutdown AirLink blanks the file, because it cannot delete it while Lua has it open; blank = not running.
+- **`cmd.jsonl`, `game.json`:** AirLink keeps its handles open too (no delete sharing, so they never point to a deleted
+  file). `game.json` is rewritten once a second instead of twice when nothing changed; changes still go out at once.
+- The pre-read of section 23 is gone with the temp file.
+
+## 25. Update 2026-12-31: lyrics that run sooner, other scripts, line time, phone let go on quit
+- **Length rule (user decision):** lyrics run without the audio check when both lengths are known, differ by less than 3 s,
+  and title and artist fit (spaces in the artist ignored: "fayewebster"). Only title and length: still waits for the audio.
+  "No voice heard" hides them, a confident aligner takes over. Text-only lyrics then run with estimated times
+  (`airlink-lyrics/src/estimate.rs`; a line is typically about 8 s off, 63 songs measured), are never `synced` and never
+  saved automatically. Timed lyrics always win. Trusted (±2 s, equal names) is unchanged. `SEARCH_RULES` goes up whenever
+  the lookup learns to find more, so remembered "no lyrics" songs are tried again.
+- **Scripts:** the subtitle font (Raj) has no Japanese, Korean, Chinese, Cyrillic, Arabic, Thai or Greek. `airlink_fonts.lua` gives
+  our line the game font that lacks the fewest of its characters; coverage is in `airlink_glyphs.lua`, made by
+  `cet/gen_glyphs.py` (run it again if a game update changes the fonts). The base language comes from `/language`
+  `Subtitles` (lyric) and `OnScreen` (name). No game font has Hindi. CET's own menu font is CET's setting: only a hint.
+- **"Hide each line after"** (default on, 3 s, 1 to 30): `age` in `airlink_subs.lua`; the time starts when the line is sent. An
+  expired line stays down until the song reaches another line.
+- **Overlay** is no longer a choice, only the automatic fallback when the game's subtitles fail (gone since section 27).
+- **Quit:** the sign is the game's window being gone for 200 ms (`window.rs`), because CET's `onShutdown` and
+  `DLL_PROCESS_DETACH` come after our threads and Winsock are dead (error 10093, measured). Order: stop listening, close
+  all RTSP connections (FIN, since section 26 a reset), stop audio, mDNS goodbye. A process that just ends gives the phone only a single reset. A new
+  window restarts the receiver. DACP `device-prevent-playback` rejected: it leaves the speaker selected and greyed out
+  (OwnTone source), and shairport-sync does not use it. Not yet checked with the real game and an iPhone.
+
+## 26. Update 2026-12-31: the phone keeps the speaker; artists written as one word
+- **Phone:** in the real game the iPhone kept the speaker for over a minute after RTSP was closed and mDNS withdrawn. With the
+  phone test (iOS 27) it also ignored DACP `device-prevent-playback` (answered 200), `device-busy` (400), a disconnected
+  jack and an orderly end (FIN) of the connection, so AirLink sends no DACP any more. It now ends the connection with a
+  **reset**: of an AirPlay 2 receiver it is known that this makes an iPhone end the session at once
+  (mikebrady/shairport-sync#2363), and the FIN left our side half open for as long as the game's process lived. No other
+  AirPlay 1 receiver was found that can make an iPhone let go.
+- **Result with the iPhone (iOS 27, 2026-12-31): nothing works.** It also kept the speaker after a reset with the mDNS goodbye
+  (seen on the network, TTL 0), a reset with the receiver still there and refusing, DACP `getspeakers`/`setspeakers` (400), and
+  30 s of silence. It never connected again by itself, not after DACP `pause` + `play` (both 200) either. Afterwards pause and
+  play on the phone gave no sound from the phone: the user has to pick "iPhone". The reset stays, because it really closes
+  the connection. Do not try these again; AirPlay 2 is the only lead left.
+- **Artist written as one word** ("fayewebster"): LRCLIB finds whole words only, and "A Stranger" is a title of many songs. When
+  nothing was found, up to five searches try where the space could be.
+
+## 27. Update 2026-12-31: the lyrics overlay is gone (user decision)
+- AirLink's own drawn lyrics (ImGui) looked bad. Lyrics are the game's subtitles or nothing. When a subtitle call raises, the
+  menu says so and the mod tries again after 5 s (before: never again until the player clicked). It was not seen to fail in the game.
+- Still drawn with ImGui: the menu and the question whether a new phone may connect.
+
+## 28. Update 2027-01-01: singer following removed, lyrics without times are placed by hand (user decision)
+- **Singer following** (test.6 to test.8, never released) was a small network that listened for the singer. It **failed in the game** (test.8, "T.O.S" by Bed): 13 of 30 lines were gone after 55 s of a 5 minute song, the
+  first three within a second, and singing was a coin toss for the network. `follow.rs`, `voice.bin` and `lyrics/heard/` are gone, so
+  the network trained on Creative Commons songs is not in the mod either. Before a line is placed, the spread of section 25 applies.
+- **Any line can be placed, not only the first.** Typical error of a line, 79 songs with known times: nothing placed 8.9 s, only the
+  first line 8.4 s, first and last 4.9 s, three lines over the text 2.3 s, six 1.0 s, every verse start 0.8 s.
+- **Menu "Place the lyrics"** (`airlink_place.lua`, only for lyrics without times): sound map with a mark for every line, big at verse
+  starts and every 8 lines. Drag a mark, or "Starts now" while the line is sung (takes off 200 ms reaction, adds the player's
+  "Timing" offset, so the line comes back at the moment it was pressed), then the next verse is picked. The rest is spread between
+  the placed lines (`estimate.rs`). A placed line that contradicts a new one is dropped.
+- **Sound map** (`soundmap.rs`): 200-4000 Hz of the stereo centre per 0.5 s. A sung moment is louder than one without singing in 92 %
+  of the cases, against 82 % for the whole sound. AirPlay sends a song only as it plays, so the map fills during the first play. It is
+  scaled to the song's own 8th to 98th percentile: loud songs are a solid wall on a fixed 30 dB range.
+- **Kept per song** in `lyrics/placed/` (numbers and times of the lines, with the id of the lyrics) and `lyrics/soundmap/` (500 songs).
+- **Files:** `state.json` carries `lyrics.place` (map, place in the song, `rev`); the text is in `lines.json`, written only when a line
+  moved and read by Lua only while the menu part is open.
+- `%d` of plain Lua 5.1 on Windows cuts numbers to 32 bits; `encode_flat` uses `%.0f`.
+- Tried in the game by the user (test.9) and kept for 0.2.2. Lyrics show in the game only while the AirLink station is on, the menu part works without it.
+
+## 29. Update 2027-01-01: Arabic, Persian, Urdu and Hebrew lyrics are sent ready for the screen
+- **What the engine does** (measured in an English game): for a normal, left-to-right text widget it draws the characters in the order they
+  are sent, from left to right. It does not join Arabic letters and does not put right-to-left text in order. Unicode's invisible direction
+  characters (LRM, LRO, RLE, PDF) are drawn as boxes, because the game's Arial has pictures for them. It has two ways to draw text
+  (`KerningOnly`, `FullShaping`, names in the exe); only the second can use the joining rules of a font, and scripts cannot choose it.
+- **Four ways of sending a line were compared in the game.** Right every time: joined letters, already in the order of the screen, no direction
+  characters, no language on the widget. Every recorded line was one row high and as wide as its text in Arial.
+- **The widget's language is not set** (`SetLanguage`, `UpdateLanguageResources`). With Arabic set the engine orders the text itself, but now
+  and then a line was squeezed into a narrow column, or ended outside the screen and only its faded background was visible.
+- **Joining** (`M.join` in `airlink_arabic.lua`): Unicode has the joined shapes as characters (Presentation Forms, U+FB50 to U+FEFC). Arial has all
+  of them, `ara_es_nawar` none, so such a line is in Arial. Checked against Windows' own text engine with the game's Arial: same picture.
+- **Order** (`M.screen`): the rules of Unicode UAX 9 without nested directions, with those for numbers (W2 to W7) and brackets (N0). A western
+  number after an Arabic letter counts as Arabic, after a Hebrew letter it does not, so "50%" and "2020-2021" look different in the two.
+  Emoji have no direction; a skin tone stays behind its emoji. Checked against Windows' ICU with random lines (Arabic, Hebrew, Latin, all
+  three kinds of digits, signs, brackets, notes, emoji, lines of several rows): no difference.
+- **Rows:** a line wider than 20 times the font size gets its own rows (`M.ROW`, widths of Arial Bold in `WIDTHS`). The engine would break it too,
+  but in the wrong order: the end of the line on top. It wraps at 1300 px while a left weapon is out, else at 1600, and the biggest subtitles have
+  size 62. Counting characters was not enough: 58 Arabic letters and spaces are up to 1660 px there. The rows are cut after the directions are known.
+- **Text that already has the joined shapes** is only put in order. So no text may go through `F:text` twice; only `update_subtitles` calls it.
+- **Invisible characters** (U+00AD, U+061C, U+200B to U+200F, U+202A to U+202E, U+2060 to U+2064, U+2066 to U+2069, U+FE00 to U+FE0F, U+FEFF) are
+  taken out of every line and singer name (`F:text` in `airlink_fonts.lua`), because LRCLIB lyrics sometimes have them. ZWNJ and ZWJ do their job in the joining first.
+- None of this when the game itself is all in Arabic: the text is sent as it is.
+- **Left out:** vowel marks and Hebrew points (the engine would not place them over their letter). Kurdish yeh, lam and reh with a small v have
+  no joined shapes: shown without the v. Letters of other languages without joined shapes in Unicode (some of Pashto and Sindhi) stay unjoined.

@@ -146,8 +146,9 @@ impl Controller {
         }
     }
 
-    /// Publishes the receiver on the RTSP port actually bound. Called once at start.
+    /// Publishes the receiver on the RTSP port actually bound. Called whenever the receiver starts.
     pub fn start_advert(self: &Arc<Self>, port: u16) {
+        self.closed.store(false, SeqCst);
         self.port.store(port, SeqCst);
         self.pending.store(true, SeqCst);
         self.republish_now();
@@ -203,7 +204,7 @@ impl Controller {
         self.update_settings(|s| s.lyrics_enabled = on);
     }
 
-    /// Withdraws and publishes again on a worker thread (the Windows backend waits ~300 ms).
+    /// Withdraws and publishes again on a worker thread (the Windows backend waits up to 0.5 s).
     pub fn republish(self: &Arc<Self>) {
         if self.port.load(SeqCst) == 0 {
             return; // no receiver
@@ -238,10 +239,12 @@ impl Controller {
         }
     }
 
-    /// Sends the mDNS goodbye and stops re-publishing. Blocking (about a second at most).
+    /// Sends the mDNS goodbye and stops re-publishing until the next [`start_advert`](Self::start_advert).
+    /// Blocking (about a second at most).
     pub fn withdraw(&self) {
         self.closed.store(true, SeqCst);
         if let Some(mut a) = lock(&self.advert).take() {
+            log!("mdns: goodbye (backend {})", a.backend_name());
             a.withdraw();
         }
     }
@@ -251,15 +254,15 @@ impl Controller {
 mod tests {
     use super::*;
     use airlink_raop::access::{AccessConfig, ApprovalAnswer, FixedApprover, PeerLookup};
-    use std::net::IpAddr;
+    use std::net::SocketAddr;
     use std::time::Duration;
 
     struct NoLookup;
     impl PeerLookup for NoLookup {
-        fn mac(&self, _: IpAddr) -> Option<String> {
+        fn mac(&self, _: SocketAddr) -> Option<String> {
             None
         }
-        fn host(&self, _: IpAddr) -> Option<String> {
+        fn host(&self, _: SocketAddr) -> Option<String> {
             None
         }
     }

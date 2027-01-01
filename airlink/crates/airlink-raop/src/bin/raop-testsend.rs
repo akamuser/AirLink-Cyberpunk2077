@@ -276,8 +276,9 @@ a=rsaaeskey:{}\r\na=aesiv:{}\r\na=min-latency:11025\r\n",
     check_status(r.status, expect_status);
 
     // 3. SETUP
-    let control = UdpSocket::bind("0.0.0.0:0").unwrap();
-    let timing = UdpSocket::bind("0.0.0.0:0").unwrap();
+    let any = if receiver_ip.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+    let control = UdpSocket::bind(any).unwrap();
+    let timing = UdpSocket::bind(any).unwrap();
     let transport = format!(
         "RTP/AVP/UDP;unicast;interleaved=0-1;mode=record;control_port={};timing_port={}",
         control.local_addr().unwrap().port(),
@@ -370,7 +371,7 @@ a=rsaaeskey:{}\r\na=aesiv:{}\r\na=min-latency:11025\r\n",
 
     // 6. Audio: 440 Hz left, 660 Hz right. Every 50th packet is held back
     //    (only sent on resend request); every 37th pair is swapped.
-    let audio = UdpSocket::bind("0.0.0.0:0").unwrap();
+    let audio = UdpSocket::bind(any).unwrap();
     let cipher = PacketCipher::new(key, iv);
     let mut reference = if wav_pcm.is_none() { Some(WavWriter::create(&expected, RATE, 2).expect("expected.wav")) } else { None };
     let packets = (seconds * RATE as f64 / FRAME as f64).ceil() as usize;

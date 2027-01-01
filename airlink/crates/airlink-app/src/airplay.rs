@@ -10,6 +10,7 @@ use airlink_raop::access::{ApprovalAnswer, ApprovalRequest, Approver};
 use airlink_raop::dmap::TrackMeta;
 use airlink_raop::rtp::PcmSink;
 use airlink_raop::server::{Events, SessionInfo};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -24,11 +25,18 @@ pub struct EngineEvents {
     stream: Option<airlink_stream::StreamHandle>,
     /// The connection the engine was last told about.
     announced: Mutex<Option<u64>>,
+    /// The connected phone sends no audio (see `PcmSink::no_audio`).
+    no_audio: Arc<AtomicBool>,
 }
 
 impl EngineEvents {
     pub fn new(tx: SyncSender<Msg>, stream: Option<airlink_stream::StreamHandle>) -> Self {
-        Self { tx, stream, announced: Mutex::new(None) }
+        Self { tx, stream, announced: Mutex::new(None), no_audio: Arc::default() }
+    }
+
+    /// A phone is connected, but not one packet of its audio arrived.
+    pub fn no_audio(&self) -> bool {
+        self.no_audio.load(Relaxed)
     }
 
     fn send(&self, m: ApMsg) {
@@ -53,9 +61,14 @@ struct EngineSink {
     stream: Option<airlink_stream::StreamHandle>,
     rate: u32,
     channels: u16,
+    no_audio: Arc<AtomicBool>,
 }
 
 impl PcmSink for EngineSink {
+    fn no_audio(&mut self, on: bool) {
+        self.no_audio.store(on, Relaxed);
+    }
+
     fn pcm(&mut self, samples: &[i16]) {
         if let Some(st) = &self.stream {
             st.push(samples, self.rate, self.channels);
@@ -72,7 +85,8 @@ impl Events for EngineEvents {
         if let Some(st) = &self.stream {
             st.flush(); // a new session starts clean
         }
-        Box::new(EngineSink { tx: self.tx.clone(), stream: self.stream.clone(), rate: s.rate, channels: s.channels })
+        self.no_audio.store(false, Relaxed);
+        Box::new(EngineSink { tx: self.tx.clone(), stream: self.stream.clone(), rate: s.rate, channels: s.channels, no_audio: self.no_audio.clone() })
     }
 
     fn metadata(&self, s: &SessionInfo, m: &TrackMeta) {
@@ -213,6 +227,10 @@ mod tests {
         ev.metadata(&info, &TrackMeta { title: Some("T".into()), ..Default::default() });
         let mut sink = ev.open_sink(&info);
         sink.pcm(&[1, 2, 3, 4]);
+        sink.no_audio(true);
+        assert!(ev.no_audio());
+        sink.no_audio(false);
+        assert!(!ev.no_audio());
         ev.artwork(&info, "image/none", &[]);
         ev.session_end(&info);
         let mut kinds = Vec::new();

@@ -156,6 +156,8 @@ fn advertise_mdns_sd(spec: &ServiceSpec) -> Result<Advert, String> {
     if spec.ip.is_none() {
         info = info.enable_addr_auto();
     }
+    // The crate's default is 75 minutes: how long phones would list us after a hard kill (no goodbye).
+    info.set_other_ttl(120).map_err(|e| format!("mdns-sd ttl: {e}"))?;
     let fullname = info.get_fullname().to_string();
     daemon.register(info).map_err(|e| format!("mdns-sd register: {e}"))?;
     log!("mdns: advertising {fullname} on port {} via mdns-sd (host {host})", spec.port);
@@ -176,8 +178,8 @@ fn advertise_windows(spec: &ServiceSpec) -> Result<Advert, String> {
 pub mod win {
     use super::ServiceSpec;
     use crate::log;
-    use std::sync::mpsc::{Sender, channel};
-    use std::time::Duration;
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::time::{Duration, Instant};
     use windows::Win32::NetworkManagement::Dns::*;
     use windows::core::PCWSTR;
 
@@ -191,6 +193,7 @@ pub mod win {
         req: Box<DNS_SERVICE_REGISTER_REQUEST>,
         instance: *mut DNS_SERVICE_INSTANCE,
         ctx: *mut Sender<u32>,
+        done: Receiver<u32>,
         name: String,
         active: bool,
     }
@@ -267,7 +270,7 @@ pub mod win {
             Err(_) => log!("mdns: Windows registration still pending after 5 s, continuing"),
         }
         log!("mdns: advertising {name} on port {} via Windows DnsServiceRegister (host {host})", spec.port);
-        Ok(Registration { req, instance, ctx, name, active: true })
+        Ok(Registration { req, instance, ctx, done: rx, name, active: true })
     }
 
     impl Registration {
@@ -276,12 +279,14 @@ pub mod win {
                 return;
             }
             self.active = false;
+            while self.done.try_recv().is_ok() {} // a registration that completed late
+            let t0 = Instant::now();
             let rc = unsafe { DnsServiceDeRegister(&*self.req, None) };
-            // Give the OS a moment to send the goodbye; the callback frees the
-            // instance copy it hands us, our own instance is freed here.
-            std::thread::sleep(Duration::from_millis(300));
+            // The OS's DNS service sends the goodbye and calls back when it is done. The callback
+            // frees the instance copy it hands us, our own instance is freed here.
+            let status = self.done.recv_timeout(Duration::from_millis(500));
             unsafe { DnsServiceFreeInstance(self.instance) };
-            log!("mdns: withdrew {} (DnsServiceDeRegister rc {rc})", self.name);
+            log!("mdns: withdrew {} (DnsServiceDeRegister rc {rc}, completed: {status:?} after {} ms)", self.name, t0.elapsed().as_millis());
             // ctx is leaked on purpose: a late callback may still read it.
             let _ = self.ctx;
         }

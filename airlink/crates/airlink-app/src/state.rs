@@ -98,6 +98,10 @@ pub struct LyricView {
     pub status: String,
     /// Which lyrics: "Chek - Mariela!? (4:14, lrclib:1234)".
     pub detail: String,
+    /// Id of the lyrics in use (a [`SearchHit::id`]).
+    pub id: Option<String>,
+    /// The player picked lyrics for this song by hand.
+    pub picked: bool,
     pub timing: Option<Timing>,
     pub align: AlignKind,
     pub offset_ms: Option<i64>,
@@ -111,6 +115,18 @@ pub struct LyricView {
     pub can_resync: bool,
     /// Index of the chosen candidate / number of candidates.
     pub warnings: Vec<String>,
+    /// Lyrics without times: what is needed to place their lines by hand.
+    pub place: Option<PlaceView>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlaceView {
+    /// Number of these lyrics in this song (for [`Cmd::PlaceLine`]).
+    pub id: u64,
+    pub song_ms: u64,
+    pub lines: Arc<airlink_proto::FileLines>,
+    /// See [`airlink_align::soundmap::SoundMap::bars`].
+    pub bars: Arc<(String, i64)>,
 }
 
 impl LyricView {
@@ -125,6 +141,8 @@ impl LyricView {
             kind: StatusKind::Idle,
             status: status.to_string(),
             detail: String::new(),
+            id: None,
+            picked: false,
             timing: None,
             align: AlignKind::None,
             offset_ms: None,
@@ -136,15 +154,39 @@ impl LyricView {
             plain_text: None,
             can_resync: false,
             warnings: Vec::new(),
+            place: None,
         }
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SearchState {
+    Busy,
+    Done,
+    /// No answer from the lyrics service.
+    Failed,
+}
+
+/// The search by hand for the playing song (gone when the song changes).
+#[derive(Clone, Debug)]
+pub struct SearchView {
+    /// Number of this search; a pick names it, so a click on an older list is ignored.
+    pub id: u64,
+    pub state: SearchState,
+    pub hits: Vec<SearchHit>,
+}
+
 #[derive(Clone, Debug)]
 pub struct SearchHit {
-    pub label: String,
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
     pub duration_ms: Option<u64>,
+    /// Can be shown line by line.
     pub synced: bool,
+    /// Has text that can be shown with estimated times, if its length fits the song.
+    pub text: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -210,8 +252,7 @@ pub struct Snapshot {
     pub capture: String,
     pub track: Option<TrackView>,
     pub lyric: LyricView,
-    pub search_busy: bool,
-    pub search_hits: Vec<SearchHit>,
+    pub search: Option<Arc<SearchView>>,
     pub manual_ms: i32,
     pub playout_ms: i32,
     pub graph: Arc<Vec<GraphPt>>,
@@ -238,8 +279,7 @@ impl Snapshot {
             capture: String::new(),
             track: None,
             lyric: LyricView::idle("Nothing playing"),
-            search_busy: false,
-            search_hits: Vec::new(),
+            search: None,
             manual_ms: 0,
             playout_ms: 0,
             graph: Arc::new(Vec::new()),
@@ -265,9 +305,13 @@ impl Snapshot {
         })
     }
 
+    pub fn search_busy(&self) -> bool {
+        self.search.as_ref().is_some_and(|s| s.state == SearchState::Busy)
+    }
+
     /// Anything the UI should keep redrawing for.
     pub fn is_live(&self) -> bool {
-        self.track.as_ref().is_some_and(|t| t.playing) || !self.approvals.is_empty() || self.search_busy
+        self.track.as_ref().is_some_and(|t| t.playing) || !self.approvals.is_empty() || self.search_busy()
     }
 }
 
@@ -296,8 +340,15 @@ pub enum Cmd {
     WrongLyrics,
     Hide(bool),
     SearchAgain,
-    Search { artist: String, title: String },
-    PickResult(usize),
+    /// Search lyrics by hand: artist, title or both.
+    Search(String),
+    /// Use this result ([`SearchHit::id`]) of search `search` for the playing song, now and next time.
+    PickResult { search: u64, id: String },
+    /// Drop the pick for the playing song and look its lyrics up automatically.
+    AutoLyrics,
+    /// Lyrics without times ([`PlaceView::id`]): this line starts at `ms`, or is not placed any more.
+    PlaceLine { place: u64, line: usize, ms: Option<i64> },
+    PlaceClear { place: u64 },
     SetManualMs(i32),
     SetPlayoutMs(i32),
     /// Lyrics on/off (off: no lookups, nothing shown).
